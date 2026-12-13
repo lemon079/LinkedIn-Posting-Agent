@@ -1,9 +1,22 @@
 import { createLLM, createBaseLLM, createCriticLLM } from "@/modules/agent";
+import { config } from "@/config/env";
 import { ChatGoogle } from "@langchain/google";
 import { ChatOpenAI } from "@langchain/openai";
 import { ChatAnthropic } from "@langchain/anthropic";
 import { ChatOllama } from "@langchain/ollama";
 import { RunnableWithFallbacks } from "@langchain/core/runnables";
+
+const origGoogleKey = config.GOOGLE_API_KEY;
+
+beforeAll(() => {
+  if (!config.GOOGLE_API_KEY) {
+    config.GOOGLE_API_KEY = "test-google-api-key";
+  }
+});
+
+afterAll(() => {
+  config.GOOGLE_API_KEY = origGoogleKey;
+});
 
 describe("createBaseLLM", () => {
   test("resolves Gemini by default", () => {

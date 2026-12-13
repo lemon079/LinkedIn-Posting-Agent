@@ -1,10 +1,23 @@
 import { checkConnection } from "@/modules/agent";
+import { config } from "@/config/env";
 import { ChatGoogle } from "@langchain/google";
 import axios from "axios";
 
 jest.mock("axios");
 
 describe("checkConnection", () => {
+  const origGoogleKey = config.GOOGLE_API_KEY;
+
+  beforeAll(() => {
+    if (!config.GOOGLE_API_KEY) {
+      config.GOOGLE_API_KEY = "test-google-api-key";
+    }
+  });
+
+  afterAll(() => {
+    config.GOOGLE_API_KEY = origGoogleKey;
+  });
+
   afterEach(() => {
     jest.clearAllMocks();
   });
