@@ -39,7 +39,7 @@ describe("Regression Bug Fixes (Bugs 1-5)", () => {
 
     test("createCriticLLM does not use defunct models like gemini-1.5-flash or gemini-2.5-flash", () => {
       // When creating a critic LLM for Gemini, it should construct without error
-      const critic = createCriticLLM({ provider: "gemini", model: "gemini-3.7-flash" });
+      const critic = createCriticLLM({ provider: "gemini", model: "gemini-3.7-flash", apiKey: "test-gemini-key" });
       expect(critic).toBeDefined();
     });
   });

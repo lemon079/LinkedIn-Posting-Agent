@@ -60,7 +60,7 @@ describe("Task A: Hiring Archetype + Auto-Select Fabrication Fix", () => {
         domain: "engineering",
       };
 
-      const result = await analyzeIntake(state as State);
+      const result = await analyzeIntake(state as State, { configurable: { apiKey: "test-gemini-key" } });
       expect(result.activeArchetype).not.toBe("teardown");
       expect(result.activeArchetype).toBe("breakdown");
     });
@@ -86,7 +86,7 @@ describe("Task A: Hiring Archetype + Auto-Select Fabrication Fix", () => {
         domain: "engineering",
       };
 
-      const result = await analyzeIntake(state as State);
+      const result = await analyzeIntake(state as State, { configurable: { apiKey: "test-gemini-key" } });
       expect(result.activeArchetype).not.toBe("teardown");
       expect(result.activeArchetype).toBe("breakdown");
     });
@@ -112,7 +112,7 @@ describe("Task A: Hiring Archetype + Auto-Select Fabrication Fix", () => {
         domain: "engineering",
       };
 
-      const result = await analyzeIntake(state as State);
+      const result = await analyzeIntake(state as State, { configurable: { apiKey: "test-gemini-key" } });
       expect(result.activeArchetype).not.toBe("teardown");
       expect(result.activeArchetype).toBe("breakdown");
     });
@@ -138,7 +138,7 @@ describe("Task A: Hiring Archetype + Auto-Select Fabrication Fix", () => {
         domain: "engineering",
       };
 
-      const result = await analyzeIntake(state as State);
+      const result = await analyzeIntake(state as State, { configurable: { apiKey: "test-gemini-key" } });
       expect(result.activeArchetype).toBe("hiring");
     });
 
@@ -163,7 +163,7 @@ describe("Task A: Hiring Archetype + Auto-Select Fabrication Fix", () => {
         domain: "engineering",
       };
 
-      const result = await analyzeIntake(state as State);
+      const result = await analyzeIntake(state as State, { configurable: { apiKey: "test-gemini-key" } });
       expect(result.activeArchetype).toBe("comparison");
     });
 
@@ -179,7 +179,7 @@ describe("Task A: Hiring Archetype + Auto-Select Fabrication Fix", () => {
         domain: "engineering",
       };
 
-      const result = await analyzeIntake(state as State);
+      const result = await analyzeIntake(state as State, { configurable: { apiKey: "test-gemini-key" } });
       expect(result.error).toContain("Intake analysis failed");
       expect(result.failedNode).toBe("analyzeIntake");
     });
