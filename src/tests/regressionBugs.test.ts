@@ -1,4 +1,4 @@
-import { DRAFT_TIMEOUT_MS, FALLBACK_DRAFT_TIMEOUT_MS, CRITIC_TIMEOUT_MS, MIN_VIABLE_LLM_TIMEOUT_MS } from "@/modules/agent/llm/timeout";
+import { DRAFT_TIMEOUT_MS, CRITIC_TIMEOUT_MS, MIN_VIABLE_LLM_TIMEOUT_MS } from "@/modules/agent/llm/timeout";
 import { normalizeProvider, createCriticLLM } from "@/modules/agent/llm/factory";
 import { handleAgentError } from "@/modules/agent/nodes/errorHandler";
 import type { State } from "@/modules/agent/core/state";
@@ -11,12 +11,8 @@ describe("Regression Bug Fixes (Bugs 1-5)", () => {
   // ──────────────────────────────────────────────────────────────────────────
   describe("Bug 2 & 5: Timeouts and Latency Guarantees", () => {
     test("draft timeouts provide realistic headroom while preventing 50s cascade", () => {
-      // Primary draft timeout is rebalanced to 18s
       expect(DRAFT_TIMEOUT_MS).toBe(18000);
-      // Fallback draft timeout is rebalanced to 10s
-      expect(FALLBACK_DRAFT_TIMEOUT_MS).toBe(10000);
-      // Combined worst-case draft generation latency is capped at ~28s (down from 50s)
-      expect(DRAFT_TIMEOUT_MS + FALLBACK_DRAFT_TIMEOUT_MS).toBeLessThanOrEqual(30000);
+      expect(DRAFT_TIMEOUT_MS).toBeLessThanOrEqual(30000);
     });
 
     test("normalizeProvider maps google and gemini uniformly", () => {
@@ -80,14 +76,9 @@ describe("Regression Bug Fixes (Bugs 1-5)", () => {
         bestDraft: "",
         bestScore: 0,
         postContent: null,
-        postUrl: null,
         retries: 0,
         error: "Intake analysis failed",
         reasoningSteps: [],
-        linkedinToken: null,
-        linkedinUrn: null,
-        llmApiKey: null,
-        mediaFiles: null,
         failedNode: "analyzeIntake",
         lastFailedNode: null,
         errorRecoveryCount: 0,
@@ -128,14 +119,9 @@ describe("Regression Bug Fixes (Bugs 1-5)", () => {
         bestDraft: "",
         bestScore: 0,
         postContent: null,
-        postUrl: null,
         retries: 0,
         error: "Intake timeout",
         reasoningSteps: [],
-        linkedinToken: null,
-        linkedinUrn: null,
-        llmApiKey: null,
-        mediaFiles: null,
         failedNode: "analyzeIntake",
         lastFailedNode: null,
         errorRecoveryCount: 0,

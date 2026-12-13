@@ -3,6 +3,7 @@
 import React, { useRef, useEffect } from "react";
 import Image from "next/image";
 import { X, FileText, Paperclip, Loader2, Eye } from "lucide-react";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -25,6 +26,15 @@ export interface AssistantAttachmentsProps {
   maxFiles?: number;
   className?: string;
 }
+
+const VALID_MIME_TYPES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+  "application/pdf",
+]);
+const MAX_FILE_SIZE_BYTES = 20 * 1024 * 1024;
 
 export const AssistantAttachments: React.FC<AssistantAttachmentsProps> = ({
   files,
@@ -61,24 +71,45 @@ export const AssistantAttachments: React.FC<AssistantAttachmentsProps> = ({
     return () => el.removeEventListener("wheel", handleWheel);
   }, []);
 
-  const handleFileInput = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const selected = Array.from(e.target.files || []);
+  const validateAndDispatch = (incoming: File[]) => {
     const availableSlots = maxFiles - files.length;
-    if (selected.length > availableSlots) {
-      alert(`You can only add up to ${availableSlots} more file(s).`);
+    if (incoming.length > availableSlots) {
+      toast.error(`You can only add up to ${availableSlots} more file(s).`);
     }
-    selected.slice(0, availableSlots).forEach((file) => {
-      if (file.size > 4 * 1024 * 1024) {
-        alert(`File ${file.name} exceeds the 4MB limit.`);
+
+    let hasImages = files.some((f) => f.type.startsWith("image/"));
+    let hasPdf = files.some((f) => !f.type.startsWith("image/"));
+
+    incoming.slice(0, Math.max(0, availableSlots)).forEach((file) => {
+      if (file.size > MAX_FILE_SIZE_BYTES) {
+        toast.error(`File "${file.name}" exceeds the 20MB limit.`);
         return;
       }
-      const validTypes = ["image/jpeg", "image/png", "image/webp"];
-      if (!validTypes.includes(file.type)) {
-        alert("Unsupported file type. Please select a JPEG, PNG, or WebP image.");
+      if (!VALID_MIME_TYPES.has(file.type)) {
+        toast.error(`Unsupported file type "${file.type || file.name}". Allowed: JPEG, PNG, WebP, GIF, PDF.`);
         return;
       }
+
+      const isPdf = file.type === "application/pdf";
+      if ((isPdf && hasImages) || (!isPdf && hasPdf)) {
+        toast.error("LinkedIn does not allow mixing images and PDF documents in one post.");
+        return;
+      }
+      if (isPdf && hasPdf) {
+        toast.error("Only one PDF document can be attached per post.");
+        return;
+      }
+
+      if (isPdf) hasPdf = true;
+      else hasImages = true;
+
       onUploadFile?.(file);
     });
+  };
+
+  const handleFileInput = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const selected = Array.from(e.target.files || []);
+    validateAndDispatch(selected);
     if (fileInputRef.current) {
       fileInputRef.current.value = "";
     }
@@ -88,12 +119,7 @@ export const AssistantAttachments: React.FC<AssistantAttachmentsProps> = ({
     if (disabled) return;
     e.preventDefault();
     const dropped = Array.from(e.dataTransfer.files || []);
-    const availableSlots = maxFiles - files.length;
-    dropped.slice(0, availableSlots).forEach((file) => {
-      if (file.size <= 4 * 1024 * 1024 && ["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
-        onUploadFile?.(file);
-      }
-    });
+    validateAndDispatch(dropped);
   };
 
   return (
@@ -110,7 +136,7 @@ export const AssistantAttachments: React.FC<AssistantAttachmentsProps> = ({
       >
         {files.map((file, idx) => {
           const isImage = file.type.startsWith("image/");
-          const fileExt = file.type.split("/")[1]?.toUpperCase() || "IMG";
+          const fileExt = file.type.split("/")[1]?.toUpperCase() || "FILE";
           const previewSrc = file.readUrl || file.base64 || "";
 
           return (
@@ -147,17 +173,23 @@ export const AssistantAttachments: React.FC<AssistantAttachmentsProps> = ({
                   <DialogHeader>
                     <DialogTitle className="truncate pr-6">{file.name}</DialogTitle>
                   </DialogHeader>
-                  <div className="pt-2 flex flex-col items-center justify-center min-h-50 relative">
-                    {previewSrc ? (
-                      <Image
-                        src={previewSrc}
-                        alt={file.name}
-                        fill
-                        unoptimized
-                        className="relative! max-w-full max-h-[60vh] object-contain rounded-lg border border-border shadow-sm"
-                      />
+                  <div className="pt-2 flex flex-col items-center justify-center">
+                    {isImage && previewSrc ? (
+                      <div className="relative w-full h-[55vh] rounded-lg overflow-hidden border border-border bg-muted/30">
+                        <Image
+                          src={previewSrc}
+                          alt={file.name}
+                          fill
+                          unoptimized
+                          className="object-contain"
+                        />
+                      </div>
                     ) : (
-                      <p className="text-sm text-slate-500">Preview not available.</p>
+                      <div className="py-8 flex flex-col items-center gap-2 text-muted-foreground">
+                        <FileText className="size-10 text-brand-blue" />
+                        <p className="text-sm font-medium text-foreground">{file.name}</p>
+                        <p className="text-xs font-mono">{fileExt} document attached</p>
+                      </div>
                     )}
                   </div>
                 </DialogContent>
@@ -170,7 +202,6 @@ export const AssistantAttachments: React.FC<AssistantAttachmentsProps> = ({
                 <p className="mt-0.5 text-[10px] text-muted-foreground font-mono">{fileExt}</p>
               </div>
 
-              {/* Explicit Delete Button */}
               <div className="relative z-20 shrink-0">
                 <Button
                   type="button"
@@ -211,7 +242,7 @@ export const AssistantAttachments: React.FC<AssistantAttachmentsProps> = ({
             className="flex min-w-32 items-center gap-1.5 rounded-lg border border-dashed border-border bg-card/40 hover:bg-card hover:border-brand-blue/50 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-400 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <Paperclip className="size-3.5 text-slate-500" />
-            <span>Attach image</span>
+            <span>Attach media</span>
           </button>
         )}
       </div>
@@ -220,7 +251,7 @@ export const AssistantAttachments: React.FC<AssistantAttachmentsProps> = ({
         type="file"
         ref={fileInputRef}
         onChange={handleFileInput}
-        accept="image/png, image/jpeg, image/webp"
+        accept="image/png, image/jpeg, image/webp, image/gif, application/pdf"
         className="hidden"
         disabled={disabled}
         multiple

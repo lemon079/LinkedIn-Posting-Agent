@@ -11,26 +11,7 @@ import "@testing-library/jest-dom";
 // Mock the hook that manages the agent state
 jest.mock("../hooks/useAgent");
 
-// Mock Assistant UI runtime and primitives for Jest CommonJS environment
-jest.mock("@assistant-ui/react", () => ({
-  AssistantRuntimeProvider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
-  useLocalRuntime: jest.fn().mockReturnValue({}),
-  AuiConfig: jest.fn().mockImplementation((x) => x),
-  Tools: jest.fn().mockImplementation((x) => x),
-  defineToolkit: jest.fn().mockImplementation((x) => x),
-  externalTool: jest.fn().mockImplementation(() => () => {}),
-}));
-
-jest.mock("@assistant-ui/react-markdown", () => ({
-  MarkdownTextPrimitive: ({ children }: { children?: React.ReactNode }) => <div>{children}</div>,
-}));
-
-jest.mock("@assistant-ui/react-markdown/styles/dot.css", () => ({}));
 jest.mock("remark-gfm", () => () => { });
-
-jest.mock("../hooks/useAgentRuntime", () => ({
-  useAgentRuntime: jest.fn().mockReturnValue({}),
-}));
 
 // Mock Supabase to prevent real client initialization
 jest.mock("@/lib/supabase/client", () => ({
@@ -217,7 +198,7 @@ describe("Frontend Dashboard UI", () => {
 
     render(<Home />);
 
-    const applyButton = screen.getByRole("button", { name: /Apply Settings/i });
+    const applyButton = await screen.findByRole("button", { name: /Apply Settings/i });
     expect(applyButton).toBeInTheDocument();
 
     // Click Apply Settings
@@ -254,7 +235,7 @@ describe("Frontend Dashboard UI", () => {
 
     render(<Home />);
 
-    const applyButton = screen.getByRole("button", { name: /Apply Settings/i });
+    const applyButton = await screen.findByRole("button", { name: /Apply Settings/i });
     fireEvent.click(applyButton);
 
     await waitFor(() => {

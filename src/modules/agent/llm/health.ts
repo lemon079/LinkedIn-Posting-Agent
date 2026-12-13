@@ -1,7 +1,7 @@
 import { createLLM, isMaskedOrInvalid } from "./factory";
 import { HumanMessage } from "@langchain/core/messages";
 import { DEFAULT_OLLAMA_URL } from "@/lib/constants";
-import { validateSafeUrl } from "@/lib/security/urlValidation";
+import { validateSafeUrlWithDns } from "@/lib/security/urlValidation";
 import type { HealthResponse } from "@/types/health";
 import axios from "axios";
 
@@ -11,11 +11,10 @@ export const checkConnection = async (
   model?: string,
   ollamaBaseUrl?: string
 ): Promise<HealthResponse> => {
-
   try {
     if (provider === "ollama") {
       const rawBase = ollamaBaseUrl || DEFAULT_OLLAMA_URL;
-      const validation = validateSafeUrl(rawBase);
+      const validation = await validateSafeUrlWithDns(rawBase);
       if (!validation.isValid || !validation.sanitizedUrl) {
         return {
           ok: false,
@@ -24,7 +23,10 @@ export const checkConnection = async (
       }
       const base = validation.sanitizedUrl;
       try {
-        const res = await axios.get(`${base}/api/tags`, { timeout: 5000 });
+        const res = await axios.get(`${base}/api/tags`, {
+          timeout: 5000,
+          maxRedirects: 0,
+        });
         const data = res.data as { models: { name: string }[] };
         const names = data.models?.map((m) => m.name) || [];
         if (model && !names.some((n) => n === model || n.startsWith(model + ":") || n.startsWith(model))) {
@@ -56,6 +58,7 @@ export const checkConnection = async (
         };
       }
     }
+
     const llm = createLLM({ provider, apiKey, model, ollamaBaseUrl });
     await llm.invoke([new HumanMessage("Say OK")]);
 
@@ -66,6 +69,7 @@ export const checkConnection = async (
         const modelsRes = await axios.get("https://api.openai.com/v1/models", {
           headers: { Authorization: `Bearer ${safeKey}` },
           timeout: 4000,
+          maxRedirects: 0,
         });
         const all = (modelsRes.data?.data as { id: string }[]) || [];
         discoveredModels = all
@@ -78,8 +82,12 @@ export const checkConnection = async (
     } else if (provider === "gemini" && safeKey) {
       try {
         const modelsRes = await axios.get(
-          `https://generativelanguage.googleapis.com/v1beta/models?key=${safeKey}`,
-          { timeout: 4000 }
+          "https://generativelanguage.googleapis.com/v1beta/models",
+          {
+            headers: { "x-goog-api-key": safeKey },
+            timeout: 4000,
+            maxRedirects: 0,
+          }
         );
         const all = (modelsRes.data?.models as { name: string }[]) || [];
         discoveredModels = all

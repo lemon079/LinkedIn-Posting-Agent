@@ -87,75 +87,76 @@ export interface Database {
         };
         Relationships: [];
       };
-      agent_checkpoints: {
+      publish_requests: {
         Row: {
+          id: string;
+          user_id: string;
           thread_id: string;
-          checkpoint_id: string;
-          parent_id: string | null;
-          user_id: string | null;
-          checkpoint_json: Json;
-          metadata_json: Json | null;
+          idempotency_key: string;
+          status: "in_progress" | "published" | "failed";
+          post_url: string | null;
+          error_message: string | null;
           created_at: string;
+          updated_at: string;
         };
         Insert: {
+          id?: string;
+          user_id: string;
           thread_id: string;
-          checkpoint_id: string;
-          parent_id?: string | null;
-          user_id?: string | null;
-          checkpoint_json: Json;
-          metadata_json?: Json | null;
+          idempotency_key: string;
+          status: "in_progress" | "published" | "failed";
+          post_url?: string | null;
+          error_message?: string | null;
           created_at?: string;
+          updated_at?: string;
         };
         Update: {
+          id?: string;
+          user_id?: string;
           thread_id?: string;
-          checkpoint_id?: string;
-          parent_id?: string | null;
-          user_id?: string | null;
-          checkpoint_json?: Json;
-          metadata_json?: Json | null;
+          idempotency_key?: string;
+          status?: "in_progress" | "published" | "failed";
+          post_url?: string | null;
+          error_message?: string | null;
           created_at?: string;
+          updated_at?: string;
         };
         Relationships: [];
       };
-      agent_checkpoint_writes: {
+      rate_limits: {
         Row: {
-          thread_id: string;
-          checkpoint_id: string;
-          task_id: string;
-          idx: number;
-          user_id: string | null;
-          channel: string;
-          type: string | null;
-          value_json: Json | null;
-          created_at: string;
+          key: string;
+          count: number;
+          reset_at: string;
         };
         Insert: {
-          thread_id: string;
-          checkpoint_id: string;
-          task_id: string;
-          idx: number;
-          user_id?: string | null;
-          channel: string;
-          type?: string | null;
-          value_json?: Json | null;
-          created_at?: string;
+          key: string;
+          count?: number;
+          reset_at: string;
         };
         Update: {
-          thread_id?: string;
-          checkpoint_id?: string;
-          task_id?: string;
-          idx?: number;
-          user_id?: string | null;
-          channel?: string;
-          type?: string | null;
-          value_json?: Json | null;
-          created_at?: string;
+          key?: string;
+          count?: number;
+          reset_at?: string;
         };
         Relationships: [];
       };
     };
     Views: Record<string, never>;
-    Functions: Record<string, never>;
+    Functions: {
+      check_rate_limit: {
+        Args: {
+          p_key: string;
+          p_limit: number;
+          p_window_ms: number;
+        };
+        Returns: Array<{
+          allowed: boolean;
+          remaining: number;
+          reset_ms: number;
+        }>;
+      };
+    };
     Enums: Record<string, never>;
   };
 }
@@ -167,5 +168,4 @@ export type UserSettingsUpdate = Database["public"]["Tables"]["user_settings"]["
 export type UserPostHistoryRow = Database["public"]["Tables"]["user_post_history"]["Row"];
 export type UserPostHistoryInsert = Database["public"]["Tables"]["user_post_history"]["Insert"];
 
-export type AgentCheckpointRow = Database["public"]["Tables"]["agent_checkpoints"]["Row"];
-export type AgentCheckpointWriteRow = Database["public"]["Tables"]["agent_checkpoint_writes"]["Row"];
+export type PublishRequestRow = Database["public"]["Tables"]["publish_requests"]["Row"];

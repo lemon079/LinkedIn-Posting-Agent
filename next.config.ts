@@ -1,8 +1,23 @@
 import type { NextConfig } from "next";
 
-const isExport = process.env.NEXT_PUBLIC_EXPORT === "true";
+const cspDirectives = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline' https://va.vercel-scripts.com",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob: https:",
+  "font-src 'self' data: https://fonts.gstatic.com",
+  "connect-src 'self' https://*.supabase.co https://vitals.vercel-insights.com",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+].join("; ");
 
 const securityHeaders = [
+  {
+    key: "Content-Security-Policy",
+    value: cspDirectives,
+  },
   {
     key: "X-DNS-Prefetch-Control",
     value: "on",
@@ -35,6 +50,17 @@ const securityHeaders = [
 
 const nextConfig: NextConfig = {
   reactCompiler: true,
+  serverExternalPackages: [
+    "@langchain/google",
+    "@langchain/openai",
+    "@langchain/anthropic",
+    "@langchain/ollama",
+    "@langchain/tavily",
+    "langsmith",
+  ],
+  images: {
+    unoptimized: true,
+  },
   async headers() {
     return [
       {
@@ -43,12 +69,6 @@ const nextConfig: NextConfig = {
       },
     ];
   },
-  ...(isExport ? {
-    output: "export",
-    images: {
-      unoptimized: true,
-    },
-  } : {}),
 };
 
 export default nextConfig;

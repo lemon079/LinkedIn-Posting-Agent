@@ -24,14 +24,17 @@ async function ensureDataDirectory() {
 
 /**
  * Retrieves the most recent hooks for pattern avoidance.
- * Scoped by user_id in multi-tenant PostgreSQL, falls back to local JSON file.
+ * Strictly tenant-scoped when Supabase is active or a userId is supplied;
+ * never falls through to shared local disk for authenticated/multi-tenant runs.
  */
 export async function getRecentHooks(
   userId?: string | null,
   domain?: string | null
 ): Promise<string[]> {
-  // If Supabase is active and userId is provided, query user_post_history
-  if (supabase && userId && userId !== "anonymous") {
+  if (supabase) {
+    if (!userId || userId === "anonymous") {
+      return [];
+    }
     try {
       let query = supabase
         .from("user_post_history")
@@ -45,17 +48,24 @@ export async function getRecentHooks(
       }
 
       const { data, error } = await query;
-      if (!error && data && data.length > 0) {
-        return data.map((d) => d.hook).filter(Boolean);
+      if (error) {
+        log.warn("Database hook lookup failed", { error: error.message, userId });
+        return [];
       }
+      return (data || []).map((d) => d.hook).filter(Boolean);
     } catch (err: unknown) {
-      log.warn("Database hook lookup failed, falling back to local storage", {
+      log.warn("Database hook lookup threw exception", {
         error: err instanceof Error ? err.message : String(err),
       });
+      return [];
     }
   }
 
-  // Local fallback
+  // Only permit local file fallback when running single-user offline (no Supabase configured)
+  if (userId && userId !== "anonymous") {
+    return [];
+  }
+
   try {
     await ensureDataDirectory();
     const data = await fs.readFile(HISTORY_FILE_PATH, "utf-8");
@@ -75,6 +85,7 @@ export async function getRecentHooks(
 
 /**
  * Records a post and its opening hook to history.
+ * Multi-tenant runs persist strictly to Supabase without mirroring to shared local disk.
  */
 export async function recordPostHistory(params: {
   userId?: string | null;
@@ -87,7 +98,8 @@ export async function recordPostHistory(params: {
   const { userId, hook, topic, domain, score, postUrn } = params;
   if (!hook) return;
 
-  if (supabase && userId && userId !== "anonymous") {
+  if (supabase) {
+    if (!userId || userId === "anonymous") return;
     try {
       const { error } = await supabase.from("user_post_history").insert({
         user_id: userId,
@@ -109,23 +121,23 @@ export async function recordPostHistory(params: {
         error: err instanceof Error ? err.message : String(err),
       });
     }
+    return;
   }
 
-  // Mirror to local storage
+  if (userId && userId !== "anonymous") {
+    return;
+  }
+
+  // Offline local-only fallback using atomic temp-file write + rename
   try {
     const currentHooks = await getRecentHooks(null, null);
     const updatedHooks = [hook, ...currentHooks.filter((h) => h !== hook)].slice(0, MAX_HOOKS);
     await ensureDataDirectory();
-    try {
-      await fs.writeFile(HISTORY_FILE_PATH, JSON.stringify(updatedHooks, null, 2), "utf-8");
-      log.debug("Saved hook to local history mirror", { hookLength: hook.length });
-    } catch (writeError) {
-      log.debug("Failed to write hook to local file (read-only filesystem or inaccessible)", {
-        error: writeError instanceof Error ? writeError.message : String(writeError),
-      });
-    }
+    const tmpPath = `${HISTORY_FILE_PATH}.${process.pid}.${Date.now()}.tmp`;
+    await fs.writeFile(tmpPath, JSON.stringify(updatedHooks, null, 2), "utf-8");
+    await fs.rename(tmpPath, HISTORY_FILE_PATH);
   } catch (error) {
-    log.debug("Failed to mirror hook to local history", {
+    log.debug("Failed to write hook to local history", {
       error: error instanceof Error ? error.message : String(error),
     });
   }

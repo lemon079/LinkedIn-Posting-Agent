@@ -31,14 +31,6 @@ export interface DraftRequest {
   webSearchEnabled?: boolean;
 }
 
-export interface DraftResponse {
-  threadId: string;
-  draft: string;
-  status: "needs_approval";
-  error?: string;
-  reasoningSteps?: Array<{ title: string; output: string }>;
-}
-
 export interface LlmOptions {
   provider?: string;
   apiKey?: string;

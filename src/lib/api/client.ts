@@ -1,7 +1,20 @@
 import axios, { AxiosRequestConfig, AxiosResponse } from "axios";
 import { getApiBaseUrl } from "./config";
 
+export class ApiError extends Error {
+  status?: number;
+  response?: { status?: number; data?: unknown };
+
+  constructor(message: string, status?: number, data?: unknown) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.response = status !== undefined ? { status, data } : undefined;
+  }
+}
+
 export const apiClient = axios.create({
+  timeout: 30_000,
   headers: {
     "Content-Type": "application/json",
   },
@@ -26,42 +39,13 @@ export async function apiRequest<T>(
   } catch (err: unknown) {
     if (axios.isAxiosError(err)) {
       const data = err.response?.data as { error?: string; message?: string } | undefined;
-      throw new Error(data?.error || data?.message || err.message || errorMessage);
+      throw new ApiError(
+        data?.error || data?.message || err.message || errorMessage,
+        err.response?.status,
+        err.response?.data
+      );
     }
     const msg = err instanceof Error ? err.message : errorMessage;
-    throw new Error(msg);
+    throw new ApiError(msg);
   }
-}
-
-/**
- * Legacy wrapper for compatibility with callers expecting an apiFetch interface.
- * Delegates directly to apiClient / apiRequest.
- */
-export async function apiFetch<T>(
-  path: string,
-  init?: RequestInit,
-  errorMessage = "Request failed"
-): Promise<T> {
-  let data: unknown = undefined;
-  if (init?.body) {
-    if (typeof init.body === "string") {
-      try {
-        data = JSON.parse(init.body);
-      } catch {
-        data = init.body;
-      }
-    } else {
-      data = init.body;
-    }
-  }
-
-  return apiRequest<T>(
-    {
-      url: path,
-      method: (init?.method as AxiosRequestConfig["method"]) || "GET",
-      headers: init?.headers as Record<string, string>,
-      data,
-    },
-    errorMessage
-  );
 }

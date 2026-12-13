@@ -5,17 +5,6 @@ import React from "react";
 import { render, screen, fireEvent } from "@testing-library/react";
 import "@testing-library/jest-dom";
 
-// Mock Assistant UI and markdown dependencies for Jest CommonJS
-jest.mock("@assistant-ui/react", () => ({
-  AssistantRuntimeProvider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
-  useLocalRuntime: jest.fn().mockReturnValue({}),
-}));
-
-jest.mock("@assistant-ui/react-markdown", () => ({
-  MarkdownTextPrimitive: ({ children }: { children?: React.ReactNode }) => <div>{children}</div>,
-}));
-
-jest.mock("@assistant-ui/react-markdown/styles/dot.css", () => ({}));
 jest.mock("remark-gfm", () => () => {});
 jest.mock("react-markdown", () => {
   return function MockReactMarkdown({ children }: { children: string }) {

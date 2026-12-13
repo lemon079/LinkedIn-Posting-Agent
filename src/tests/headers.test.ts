@@ -10,6 +10,7 @@ describe("Security Headers Configuration", () => {
       expect(rootRoute).toBeDefined();
 
       const headerKeys = rootRoute?.headers.map((h) => h.key);
+      expect(headerKeys).toContain("Content-Security-Policy");
       expect(headerKeys).toContain("X-DNS-Prefetch-Control");
       expect(headerKeys).toContain("Strict-Transport-Security");
       expect(headerKeys).toContain("X-Frame-Options");

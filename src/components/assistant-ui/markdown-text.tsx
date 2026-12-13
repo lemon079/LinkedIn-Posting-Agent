@@ -1,18 +1,16 @@
 "use client";
 
 import React, { memo } from "react";
-import { MarkdownTextPrimitive, type MarkdownTextPrimitiveProps } from "@assistant-ui/react-markdown";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import "@assistant-ui/react-markdown/styles/dot.css";
 import { cn } from "@/lib/utils";
 
-export interface MarkdownTextProps extends Omit<MarkdownTextPrimitiveProps, "children"> {
+export interface MarkdownTextProps {
   className?: string;
   children?: React.ReactNode;
 }
 
-const MarkdownTextImpl = ({ className, children, ...props }: MarkdownTextProps) => {
+const MarkdownTextImpl = ({ className, children }: MarkdownTextProps) => {
   const commonClasses = cn(
     "aui-md text-sm leading-relaxed text-slate-800 dark:text-slate-200 wrap-break-word",
     "[&_p]:mb-3 [&_p:last-child]:mb-0",
@@ -30,20 +28,12 @@ const MarkdownTextImpl = ({ className, children, ...props }: MarkdownTextProps) 
     className
   );
 
-  if (typeof children === "string") {
-    return (
-      <div className={commonClasses}>
-        <ReactMarkdown remarkPlugins={[remarkGfm]}>{children}</ReactMarkdown>
-      </div>
-    );
-  }
+  const content = typeof children === "string" ? children : "";
 
   return (
-    <MarkdownTextPrimitive
-      remarkPlugins={[remarkGfm]}
-      className={commonClasses}
-      {...props}
-    />
+    <div className={commonClasses}>
+      <ReactMarkdown remarkPlugins={[remarkGfm]}>{content}</ReactMarkdown>
+    </div>
   );
 };
 

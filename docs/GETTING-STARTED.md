@@ -1,7 +1,6 @@
-<!-- generated-by: gsd-doc-writer -->
 # Getting Started with Praxis
 
-Welcome to Praxis. This guide will walk you through setting up your local environment, initializing the database, and generating your first LinkedIn post with our autonomous multi-agent studio.
+Welcome to Praxis. This guide walks through setting up your local environment, applying database migrations, and drafting your first LinkedIn post.
 
 ---
 
@@ -9,9 +8,9 @@ Welcome to Praxis. This guide will walk you through setting up your local enviro
 
 Before setting up Praxis, ensure you have the following installed:
 
-- **Node.js**: `>= 20.0.0` (v22 LTS recommended as configured in `.github/workflows/ci.yml`).
-- **npm**: `>= 10.0.0` (or `pnpm` / `yarn`).
-- **Supabase Account & Project**: Required for state checkpointing, user settings, post history, and media storage.
+- **Node.js**: `>= 22.0.0` (enforced via `package.json` `engines` and `.github/workflows/ci.yml`).
+- **npm**: `>= 10.0.0`.
+- **Supabase Account & Project**: Required for authentication, encrypted user settings, post history, `publish_requests` idempotency ledger, and private media storage.
 - **LLM API Key**:
   - Google Gemini API Key (`GOOGLE_API_KEY`) for `gemini-3.7-flash` / `gemini-2.5-flash`, OR
   - OpenAI API Key (`OPENAI_API_KEY`), OR
@@ -66,13 +65,11 @@ LINKEDIN_REDIRECT_URI="http://localhost:3000/api/auth/linkedin/callback"
 ```
 
 ### 4. Initialize Database Schema
-1. Navigate to the **SQL Editor** in your [Supabase Dashboard](https://supabase.com/dashboard).
-2. Open [`src/config/schema.sql`](file:///d:/Work/linkedin-agent/src/config/schema.sql) in this repository.
-3. Paste the contents into the Supabase SQL Editor and run the script. This creates:
+1. Apply the versioned migrations in `supabase/migrations/` in chronological order (or run the combined canonical DDL in [`src/config/schema.sql`](file:///d:/Work/linkedin-agent/src/config/schema.sql) in the Supabase SQL Editor). This creates:
    - `user_settings`
    - `user_post_history`
-   - `agent_checkpoints` & `agent_checkpoint_writes`
-   - `temp-uploads` storage bucket with public read policies.
+   - `publish_requests` (idempotency ledger)
+   - Private `temp-uploads` storage bucket with 20 MB limit, MIME allowlist, and owner-scoped RLS policies.
 
 ---
 
@@ -101,9 +98,9 @@ Visit [http://localhost:3000](http://localhost:3000) in your browser.
 - **Cause**: The application is starting with `NODE_ENV=production` without an `ENCRYPTION_KEY` configured.
 - **Solution**: Generate a 32-byte (64-character) hex string using `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"` and set it in `.env` or your hosting provider dashboard.
 
-### 2. `Database error: relation "agent_checkpoints" does not exist`
-- **Cause**: Supabase DDL schema was not executed prior to running the agent.
-- **Solution**: Open `src/config/schema.sql` and execute all DDL statements in the Supabase SQL Editor.
+### 2. `Database error: relation "publish_requests" does not exist`
+- **Cause**: Supabase migrations were not applied before running the app.
+- **Solution**: Run all SQL files in `supabase/migrations/` in chronological order (or execute `src/config/schema.sql`) in the Supabase SQL Editor.
 
 ### 3. `Failed to decrypt ciphertext with active encryption key`
 - **Cause**: Changing the `ENCRYPTION_KEY` after saving encrypted credentials in `user_settings` will prevent decryption of previously encrypted keys.

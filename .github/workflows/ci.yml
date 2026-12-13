@@ -12,8 +12,8 @@ on:
       - dev
   workflow_dispatch:
 
-env:
-  ENCRYPTION_KEY: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+permissions:
+  contents: read
 
 jobs:
   lint-and-typecheck:
@@ -30,13 +30,32 @@ jobs:
           cache: 'npm'
 
       - name: Install Dependencies
-        run: npm install
+        run: npm ci
 
       - name: Run ESLint
         run: npm run lint
 
       - name: TypeScript Type Check
         run: npx tsc --noEmit
+
+  security-audit:
+    name: Dependency Security Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Audit Production Dependencies
+        run: npm audit --omit=dev --audit-level=high
 
   unit-tests:
     name: Run Unit Tests
@@ -52,10 +71,12 @@ jobs:
           cache: 'npm'
 
       - name: Install Dependencies
-        run: npm install
+        run: npm ci
 
       - name: Run Jest Unit Tests
         run: npm run tests -- --ci --coverage
+        env:
+          ENCRYPTION_KEY: "ci-ephemeral-test-encryption-key-not-for-production"
 
   build-production:
     name: Build Production Bundle
@@ -72,7 +93,7 @@ jobs:
           cache: 'npm'
 
       - name: Install Dependencies
-        run: npm install
+        run: npm ci
 
       - name: Next.js Production Build
         run: npm run build

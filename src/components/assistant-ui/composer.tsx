@@ -58,6 +58,8 @@ export const AssistantComposer: React.FC<AssistantComposerProps> = ({
   onGenerate,
   hasDraft = false,
   reasoningSteps = [],
+  critiqueScore = null,
+  critiqueVerdict = null,
   onRefine,
   className,
 }) => {
@@ -455,8 +457,8 @@ export const AssistantComposer: React.FC<AssistantComposerProps> = ({
               )}
             </div>
 
-            {/* Agent Telemetry Stream: Sleek pill badges */}
-            {(isGenerating || reasoningSteps.length > 0 || hasDraft) && (
+            {/* Agent Telemetry Stream: Derived strictly from live pipeline state */}
+            {(isGenerating || reasoningSteps.length > 0 || critiqueScore !== null) && (
               <div className="p-3 rounded-xl border border-border/60 bg-muted/20 space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground flex items-center gap-1">
@@ -470,22 +472,26 @@ export const AssistantComposer: React.FC<AssistantComposerProps> = ({
                   )}
                 </div>
                 <div className="flex items-center gap-1.5 flex-wrap">
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 flex items-center gap-1">
-                    <span>⚡</span>
-                    <span>Intake Analyzed</span>
-                  </span>
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-blue-500/10 text-blue-600 dark:text-blue-400 border border-blue-500/20 flex items-center gap-1">
-                    <span>🌐</span>
-                    <span>Grounded with benchmarks</span>
-                  </span>
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-purple-500/10 text-purple-600 dark:text-purple-400 border border-purple-500/20 flex items-center gap-1">
-                    <Target className="size-2.5" />
-                    <span>Critic Score: 8.5/10</span>
-                  </span>
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 flex items-center gap-1">
-                    <ShieldCheck className="size-2.5" />
-                    <span>Safety Verified</span>
-                  </span>
+                  {reasoningSteps.map((step) => (
+                    <span
+                      key={step.title}
+                      className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 flex items-center gap-1"
+                    >
+                      <span>{step.title}</span>
+                    </span>
+                  ))}
+                  {critiqueScore !== null && (
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-purple-500/10 text-purple-600 dark:text-purple-400 border border-purple-500/20 flex items-center gap-1">
+                      <Target className="size-2.5" />
+                      <span>Critic Score: {critiqueScore}/10</span>
+                    </span>
+                  )}
+                  {!isGenerating && hasDraft && critiqueVerdict && (
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 flex items-center gap-1">
+                      <ShieldCheck className="size-2.5" />
+                      <span>{critiqueVerdict === "needs_human_review" ? "Needs Review" : "Guardrails Passed"}</span>
+                    </span>
+                  )}
                 </div>
               </div>
             )}

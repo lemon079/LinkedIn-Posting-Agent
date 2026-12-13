@@ -1,19 +1,61 @@
 import { config } from "@/config/env";
 import { supabase } from "@/lib/supabase/server";
-import { saveLinkedInCredentials } from "@/modules/user";
+import { fetchUserSettingsRow, saveLinkedInCredentials } from "@/modules/user";
 import { logger } from "@/lib/logger";
 import type { LinkedInCallbackResult } from "./types";
 import axios from "axios";
 
 const log = logger.child({ module: "AuthService" });
+const OAUTH_HTTP_TIMEOUT_MS = 15_000;
+
+function parseValidOrigin(rawUrl: string | undefined): string | null {
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.origin;
+    }
+  } catch {
+    // Ignore invalid configured URL
+  }
+  return null;
+}
+
+export function resolveTrustedOrigin(request: Request): string {
+  const siteOrigin = parseValidOrigin(config.NEXT_PUBLIC_SITE_URL);
+  if (siteOrigin) return siteOrigin;
+
+  const redirectOrigin = parseValidOrigin(config.LINKEDIN_REDIRECT_URI);
+  if (redirectOrigin && !redirectOrigin.includes("localhost") && !redirectOrigin.includes("127.0.0.1")) {
+    return redirectOrigin;
+  }
+
+  return new URL(request.url).origin;
+}
+
+export function resolveLinkedInRedirectUri(baseUrl: string): string {
+  if (config.LINKEDIN_REDIRECT_URI) {
+    try {
+      const parsed = new URL(config.LINKEDIN_REDIRECT_URI);
+      const isConfiguredLocal =
+        parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1";
+      const isBaseLocal = baseUrl.includes("localhost") || baseUrl.includes("127.0.0.1");
+      if (!isConfiguredLocal || isBaseLocal) {
+        return config.LINKEDIN_REDIRECT_URI;
+      }
+    } catch {
+      // Fall back to origin-derived callback URL
+    }
+  }
+  return `${baseUrl}/api/auth/linkedin/callback`;
+}
 
 export async function handleLinkedInCallback(
   code: string,
   baseUrl: string
 ): Promise<LinkedInCallbackResult> {
-  const computedRedirectUri = `${baseUrl}/api/auth/linkedin/callback`;
+  const computedRedirectUri = resolveLinkedInRedirectUri(baseUrl);
 
-  // 1. Exchange authorization code for access token
   let tokenData: {
     access_token?: string;
     refresh_token?: string;
@@ -31,7 +73,11 @@ export async function handleLinkedInCallback(
         client_id: config.LINKEDIN_CLIENT_ID || "",
         client_secret: config.LINKEDIN_CLIENT_SECRET || "",
       }),
-      { headers: { "Content-Type": "application/x-www-form-urlencoded" } }
+      {
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        timeout: OAUTH_HTTP_TIMEOUT_MS,
+        maxRedirects: 0,
+      }
     );
     tokenData = tokenRes.data;
   } catch (err: unknown) {
@@ -47,14 +93,13 @@ export async function handleLinkedInCallback(
   }
 
   const accessToken = tokenData.access_token;
-  // Calculate expiration (default to 60 days = 5184000s if not specified)
   const expiresInSeconds = tokenData.expires_in || 5184000;
   const expiresAt = Date.now() + expiresInSeconds * 1000;
 
-  // 2. Fetch user profile info (OpenID Connect userinfo endpoint)
   let profileData: {
     sub?: string;
     email?: string;
+    email_verified?: boolean;
     name?: string;
     picture?: string;
     given_name?: string;
@@ -63,6 +108,8 @@ export async function handleLinkedInCallback(
   try {
     const profileRes = await axios.get("https://api.linkedin.com/v2/userinfo", {
       headers: { Authorization: `Bearer ${accessToken}` },
+      timeout: OAUTH_HTTP_TIMEOUT_MS,
+      maxRedirects: 0,
     });
     profileData = profileRes.data;
   } catch (err: unknown) {
@@ -84,7 +131,11 @@ export async function handleLinkedInCallback(
     throw new Error("Email not returned by LinkedIn OIDC");
   }
 
-  // Require Supabase to be configured for authentication
+  if (profileData.email_verified === false) {
+    log.warn("Rejecting LinkedIn login with unverified email", { personUrn });
+    throw new Error("LinkedIn email address must be verified before signing in.");
+  }
+
   if (!supabase) {
     log.error("Supabase client is not configured for authentication");
     throw new Error("Supabase is not configured for authentication");
@@ -95,9 +146,9 @@ export async function handleLinkedInCallback(
     name: profileData.name || "",
     avatar_url: profileData.picture || "",
     picture: profileData.picture || "",
+    linkedin_urn: personUrn,
   };
 
-  // 3. Try to create the user in Supabase
   const { data: createdUserData, error: createError } = await supabase.auth.admin.createUser({
     email,
     email_confirm: true,
@@ -111,7 +162,6 @@ export async function handleLinkedInCallback(
     }
   }
 
-  // 4. Generate a magic login link
   const { data: linkData, error: linkError } = await supabase.auth.admin.generateLink({
     type: "magiclink",
     email,
@@ -120,7 +170,7 @@ export async function handleLinkedInCallback(
     },
   });
 
-  if (linkError || !linkData?.properties?.action_link) {
+  if (linkError || !linkData?.properties?.hashed_token) {
     log.error("Failed to generate magic login link", { error: linkError?.message });
     throw linkError || new Error("Failed to generate login link");
   }
@@ -128,6 +178,16 @@ export async function handleLinkedInCallback(
   const userId = linkData.user?.id || createdUserData?.user?.id;
   const refreshToken = tokenData.refresh_token || null;
   if (userId) {
+    const existingSettings = await fetchUserSettingsRow(supabase, userId);
+    if (existingSettings?.linkedin_urn && existingSettings.linkedin_urn !== personUrn) {
+      log.error("Blocked LinkedIn OAuth account takeover attempt due to URN mismatch", {
+        userId,
+        expectedUrn: existingSettings.linkedin_urn,
+        receivedUrn: personUrn,
+      });
+      throw new Error("This email is already linked to a different LinkedIn profile.");
+    }
+
     try {
       await supabase.auth.admin.updateUserById(userId, {
         user_metadata: userMetadata,
@@ -142,7 +202,6 @@ export async function handleLinkedInCallback(
     accessToken,
     personUrn,
     expiresAt,
-    actionLink: linkData.properties.action_link,
     emailOtp: linkData.properties.email_otp,
     hashedToken: linkData.properties.hashed_token,
     email,

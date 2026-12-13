@@ -49,41 +49,48 @@ describe("LangChain Agent Integration Tests (End-to-End & Flakiness Mitigation)"
   });
 
   describe("2. Full Compiled Graph Execution", () => {
-    it("should execute full agent graph up to publishPost interrupt checkpoint", async () => {
+    it("should execute full stateless agent graph to completion", async () => {
       if (!hasApiKey) {
         console.warn("[Integration Test] Skipping full graph test: No API keys configured in environment.");
         return;
       }
 
-      const threadId = `integration-test-${Date.now()}`;
-      const threadConfig = { configurable: { thread_id: threadId } };
+      const runConfigurable = {
+        apiKey: config.GOOGLE_API_KEY || process.env.OPENAI_API_KEY,
+      };
 
       const initialState = {
         topic: "PostgreSQL MVCC and Autovacuum Tuning",
         context: "Explain dead tuple bloat and scale factor adjustments",
         domain: "engineering",
         llmProvider: config.GOOGLE_API_KEY ? "gemini" : "openai",
-        llmApiKey: config.GOOGLE_API_KEY || process.env.OPENAI_API_KEY,
       };
 
       try {
         const runGraph = async () => {
           const eventStream = agent.streamEvents(initialState, {
             version: "v2",
-            configurable: threadConfig.configurable,
+            configurable: runConfigurable,
           });
 
           const executedNodes: string[] = [];
+          let rootRunId: string | undefined;
+          let finalOutput: Record<string, unknown> = {};
 
           for await (const event of eventStream) {
+            if (!rootRunId && event.run_id) {
+              rootRunId = event.run_id;
+            }
             if (event.event === "on_chain_start") {
-              if (["analyzeIntake", "generateDraft", "critiqueDraft", "refineDraft", "promoteBestDraft", "guardrail", "validatePost"].includes(event.name)) {
+              if (["analyzeIntake", "generateDraft", "critiqueDraft", "refineDraft", "promoteBestDraft", "runGuardrails", "validatePost"].includes(event.name)) {
                 executedNodes.push(event.name);
               }
+            } else if (event.event === "on_chain_end" && rootRunId && event.run_id === rootRunId && event.data?.output) {
+              finalOutput = event.data.output as Record<string, unknown>;
             }
           }
 
-          return await agent.getState(threadConfig);
+          return { values: finalOutput, executedNodes };
         };
 
         const timeoutPromise = new Promise<{ values: { error: string } }>((resolve) => {
@@ -99,9 +106,6 @@ describe("LangChain Agent Integration Tests (End-to-End & Flakiness Mitigation)"
         } else if ("draft" in graphState.values && graphState.values.draft) {
           expect(typeof graphState.values.draft).toBe("string");
           expect((graphState.values.draft as string).length).toBeGreaterThan(10);
-          if ("next" in graphState) {
-            expect((graphState as { next?: string[] }).next?.[0]).toBe("publishPost");
-          }
         } else {
           expect(graphState.values).toBeDefined();
         }

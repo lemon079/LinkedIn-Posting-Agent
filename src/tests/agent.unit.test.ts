@@ -1,5 +1,4 @@
 import { FakeListChatModel } from "@langchain/core/utils/testing";
-import { MemorySaver } from "@langchain/langgraph";
 import {
   analyzeIntake,
   generateDraft,
@@ -8,19 +7,19 @@ import {
   promoteBestDraft,
   runGuardrails,
   validatePost,
-  publishPost,
 } from "@/modules/agent/nodes";
 import type { State } from "@/modules/agent/core/state";
 import type { IntakeAnalysis, CritiqueResult } from "@/modules/agent/core/schemas";
 import * as llmService from "@/modules/agent/llm/factory";
 import * as linkedinService from "@/modules/linkedin/api";
+import { publishDraft } from "@/modules/linkedin/publishService";
 import { invokeWithTimeout } from "@/modules/agent/llm/timeout";
 import { agent } from "@/modules/agent/graph";
 
 
 process.env.LANGCHAIN_TRACING_V2 = "false";
 
-describe("LangChain Agent Unit Tests (Mocked LLM & In-Memory State)", () => {
+describe("LangChain Agent Unit Tests (Mocked LLM & Stateless Graph)", () => {
   jest.setTimeout(15000);
 
   afterEach(() => {
@@ -48,17 +47,12 @@ describe("LangChain Agent Unit Tests (Mocked LLM & In-Memory State)", () => {
     bestDraft: "",
     bestScore: 0,
     postContent: null,
-    postUrl: null,
     retries: 0,
     error: null,
     reasoningSteps: [],
-    linkedinToken: null,
-    linkedinUrn: null,
     llmProvider: "mock",
-    llmApiKey: "mock-key",
     llmModel: "mock-model",
     ollamaBaseUrl: null,
-    mediaFiles: null,
     userId: "",
     failedNode: null,
     lastFailedNode: null,
@@ -483,7 +477,7 @@ describe("LangChain Agent Unit Tests (Mocked LLM & In-Memory State)", () => {
       expect(result).toEqual({});
     });
 
-    it("should increment retries if postContent is empty", async () => {
+    it("should fail immediately if postContent is empty (avoiding empty refine loop)", async () => {
       const emptyState: State = {
         ...baseState,
         postContent: "",
@@ -492,13 +486,26 @@ describe("LangChain Agent Unit Tests (Mocked LLM & In-Memory State)", () => {
 
       const result = await validatePost(emptyState);
       expect(result.retries).toBe(1);
+      expect(result.error).toContain("Empty post content");
+      expect(result.failedNode).toBe("validatePost");
+    });
+
+    it("should increment retries if postContent exceeds 3000 characters", async () => {
+      const oversizedState: State = {
+        ...baseState,
+        postContent: "a".repeat(3100),
+        retries: 0,
+      };
+
+      const result = await validatePost(oversizedState);
+      expect(result.retries).toBe(1);
       expect(result.error).toBeUndefined();
     });
 
-    it("should trigger error when retries reach max limit (2)", async () => {
+    it("should trigger error when retries reach max limit (2) on oversized postContent", async () => {
       const maxRetriedState: State = {
         ...baseState,
-        postContent: "",
+        postContent: "a".repeat(3100),
         retries: 1,
       };
 
@@ -508,60 +515,41 @@ describe("LangChain Agent Unit Tests (Mocked LLM & In-Memory State)", () => {
     });
   });
 
-  describe("8. Publishing Node Logic", () => {
-    it("should skip publishing if state has an error", async () => {
-      const errorState: State = {
-        ...baseState,
-        error: "Prior node failed",
-        postContent: "Some content",
-      };
-
-      const result = await publishPost(errorState);
-      expect(result).toEqual({});
-    });
-
-    it("should call publishLinkedInPost service and return postUrl on success", async () => {
+  describe("8. LinkedIn Publish Service Logic", () => {
+    it("should call publishLinkedInPost service and return ok=true with postUrl on success", async () => {
       jest.spyOn(linkedinService, "publishLinkedInPost").mockResolvedValue({
         postUrl: "https://www.linkedin.com/feed/update/urn:li:share:123456789",
+        postUrn: "urn:li:share:123456789",
       });
 
-      const readyState: State = {
-        ...baseState,
-        postContent: "Ready to publish content",
-        linkedinToken: "valid-token",
-        linkedinUrn: "urn:li:person:123",
-      };
-
-      const result = await publishPost(readyState);
-      expect(result.postUrl).toBe("https://www.linkedin.com/feed/update/urn:li:share:123456789");
+      const result = await publishDraft({
+        userId: "user-123",
+        draft: "Ready to publish content",
+        liToken: "valid-token",
+        liUrn: "urn:li:person:123",
+      });
+      expect(result).toEqual({
+        ok: true,
+        postUrl: "https://www.linkedin.com/feed/update/urn:li:share:123456789",
+        postUrn: "urn:li:share:123456789",
+      });
     });
-  });
 
-  describe("9. In-Memory State Checkpointing", () => {
-    it("should save and retrieve checkpoint state using MemorySaver", async () => {
-      const memorySaver = new MemorySaver();
-      const threadConfig = { configurable: { thread_id: "test-thread-101" } };
+    it("should return ok=false when publishLinkedInPost fails", async () => {
+      jest.spyOn(linkedinService, "publishLinkedInPost").mockResolvedValue({
+        error: "LinkedIn API rejected post",
+      });
 
-      const checkpoint = {
-        v: 1,
-        id: "chk-101",
-        ts: new Date().toISOString(),
-        channel_values: {
-          topic: "State Persistence Test",
-          draft: "Persisted draft text",
-          postContent: "Persisted post content",
-        },
-        channel_versions: {},
-        versions_seen: {},
-        pending_sends: [],
-      };
-
-      await memorySaver.put(threadConfig, checkpoint as unknown as Parameters<typeof memorySaver.put>[1], { source: "update", step: 1, parents: {} });
-      const retrieved = await memorySaver.get(threadConfig);
-
-      expect(retrieved).toBeDefined();
-      expect(retrieved?.channel_values.topic).toBe("State Persistence Test");
-      expect(retrieved?.channel_values.draft).toBe("Persisted draft text");
+      const result = await publishDraft({
+        userId: "user-123",
+        draft: "Ready to publish content",
+        liToken: "valid-token",
+        liUrn: "urn:li:person:123",
+      });
+      expect(result).toEqual({
+        ok: false,
+        error: "LinkedIn API rejected post",
+      });
     });
   });
 
@@ -695,9 +683,6 @@ describe("LangChain Agent Unit Tests (Mocked LLM & In-Memory State)", () => {
         } as unknown as ReturnType<typeof llmService.createLLM>;
       });
 
-      const threadId = `fail-no-emergency-test-${Date.now()}`;
-      const threadConfig = { configurable: { thread_id: threadId, apiKey: "mock-key" } };
-
       const eventStream = agent.streamEvents(
         {
           topic: "Kafka Gotchas",
@@ -708,12 +693,18 @@ describe("LangChain Agent Unit Tests (Mocked LLM & In-Memory State)", () => {
         },
         {
           version: "v2",
-          configurable: threadConfig.configurable,
+          configurable: { apiKey: "mock-key" },
         }
       );
 
       const executedNodes: string[] = [];
+      let rootRunId: string | undefined;
+      let finalValues: Partial<State> = {};
+
       for await (const event of eventStream) {
+        if (!rootRunId && event.run_id) {
+          rootRunId = event.run_id;
+        }
         if (
           event.event === "on_chain_start" &&
           ["analyzeIntake", "generateDraft", "handleAgentError", "critiqueDraft", "promoteBestDraft", "runGuardrails"].includes(
@@ -721,6 +712,8 @@ describe("LangChain Agent Unit Tests (Mocked LLM & In-Memory State)", () => {
           )
         ) {
           executedNodes.push(event.name);
+        } else if (event.event === "on_chain_end" && rootRunId && event.run_id === rootRunId && event.data?.output) {
+          finalValues = event.data.output as Partial<State>;
         }
       }
 
@@ -730,10 +723,9 @@ describe("LangChain Agent Unit Tests (Mocked LLM & In-Memory State)", () => {
       expect(executedNodes).not.toContain("critiqueDraft");
       expect(executedNodes).not.toContain("promoteBestDraft");
 
-      const finalState = await agent.getState(threadConfig);
-      expect(finalState.values.error).toContain("Generation failed — try again.");
-      expect(finalState.values.errorDetails?.status).toBe("failed");
-      expect(finalState.values.errorDetails?.retryable).toBe(true);
+      expect(finalValues.error).toContain("Generation failed — try again.");
+      expect(finalValues.errorDetails?.status).toBe("failed");
+      expect(finalValues.errorDetails?.retryable).toBe(true);
     });
   });
 

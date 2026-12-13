@@ -1,49 +1,74 @@
 import { NextResponse } from "next/server";
-import { handleLinkedInCallback } from "@/modules/auth";
+import crypto from "crypto";
+import { handleLinkedInCallback, resolveTrustedOrigin } from "@/modules/auth";
 import { supabase } from "@/lib/supabase/server";
 import { logger } from "@/lib/logger";
+import { redactSecrets } from "@/lib/utils";
 
 const log = logger.child({ module: "OAuthCallback" });
+
+function timingSafeEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function clearTransientOAuthCookies(response: NextResponse) {
+  response.cookies.set("li_oauth_state", "", {
+    path: "/",
+    maxAge: 0,
+    httpOnly: true,
+    sameSite: "lax",
+    secure: process.env.NODE_ENV === "production",
+  });
+  response.cookies.set("praxis_oauth_handoff", "", {
+    path: "/",
+    maxAge: 0,
+    httpOnly: true,
+    sameSite: "lax",
+    secure: process.env.NODE_ENV === "production",
+  });
+}
 
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
   const code = searchParams.get("code");
   const state = searchParams.get("state");
   const error = searchParams.get("error");
-  const error_description = searchParams.get("error_description");
+  const errorDescription = searchParams.get("error_description");
 
-  const baseUrl = new URL(request.url).origin;
+  const baseUrl = resolveTrustedOrigin(request);
 
   if (error) {
-    const errorMsg = String(error_description || error);
-    log.error(`OAuth provider error received`, { error: errorMsg });
+    const errorMsg = String(errorDescription || error);
+    log.error("OAuth provider error received", { error: errorMsg });
     return NextResponse.redirect(`${baseUrl}/?error=${encodeURIComponent(errorMsg)}`);
   }
 
   if (!code) {
-    log.error(`OAuth callback missing authorization code`);
+    log.error("OAuth callback missing authorization code");
     return NextResponse.redirect(`${baseUrl}/?error=missing_code`);
   }
 
-  // 1. CSRF State Validation
   const cookiesHeader = request.headers.get("cookie") || "";
   const cookieMatch = cookiesHeader.match(/(?:^|;\s*)li_oauth_state=([^;]+)/);
   const storedState = cookieMatch ? decodeURIComponent(cookieMatch[1]) : null;
 
-  if (!state || !storedState || state !== storedState) {
-    log.error(`CSRF State mismatch in OAuth callback`, {
+  if (!state || !storedState || !timingSafeEquals(state, storedState)) {
+    log.error("CSRF State mismatch in OAuth callback", {
       receivedState: state ? "PRESENT" : "MISSING",
       storedState: storedState ? "PRESENT" : "MISSING",
     });
-    return NextResponse.redirect(`${baseUrl}/?error=invalid_oauth_state`);
+    const mismatchResponse = NextResponse.redirect(`${baseUrl}/?error=invalid_oauth_state`);
+    clearTransientOAuthCookies(mismatchResponse);
+    return mismatchResponse;
   }
 
   try {
-    log.info(`Exchanging authorization code for credentials`);
+    log.info("Exchanging authorization code for credentials");
     const result = await handleLinkedInCallback(code, baseUrl);
 
-    // Tokens are safely saved in user_settings table via saveLinkedInCredentials.
-    // Attempt session exchange on the server if hashedToken and supabase are available.
     let sessionToken: string | undefined;
     if (supabase && result.hashedToken) {
       try {
@@ -51,58 +76,46 @@ export async function GET(request: Request) {
           token_hash: result.hashedToken,
           type: "magiclink",
         });
-        if (!verifyError && authData?.session) {
+        if (!verifyError && authData?.session?.access_token) {
           sessionToken = authData.session.access_token;
+        } else if (verifyError) {
+          log.error("Server session exchange via verifyOtp returned an error", {
+            error: verifyError.message,
+          });
         }
       } catch (verifyErr) {
-        log.warn("Server session exchange via verifyOtp encountered an error", {
+        log.error("Server session exchange via verifyOtp threw an error", {
           error: verifyErr instanceof Error ? verifyErr.message : String(verifyErr),
         });
       }
     }
 
-    // Determine redirect destination:
-    // If session token was acquired directly, redirect to origin.
-    // If not, fall back to actionLink which performs browser-based session verification.
-    const redirectTarget = sessionToken ? `${baseUrl}/` : (result.actionLink || `${baseUrl}/`);
-    const response = NextResponse.redirect(redirectTarget);
-
-    // Clear the CSRF state cookie
-    response.cookies.set("li_oauth_state", "", {
-      path: "/",
-      maxAge: 0,
-      httpOnly: true,
-      sameSite: "lax",
-    });
-
-    // Clear legacy insecure handoff cookie
-    response.cookies.set("praxis_oauth_handoff", "", {
-      path: "/",
-      maxAge: 0,
-      httpOnly: true,
-      sameSite: "lax",
-    });
-
-    // If sessionToken is available, set secure, httpOnly session cookie
-    if (sessionToken) {
-      response.cookies.set("praxis_session", sessionToken, {
-        path: "/",
-        maxAge: 60 * 60 * 24 * 7, // 7 days
-        sameSite: "lax",
-        secure: process.env.NODE_ENV === "production",
-        httpOnly: true,
-      });
+    if (!sessionToken) {
+      log.error("OAuth session exchange failed; refusing URL-fragment actionLink fallback");
+      const failResponse = NextResponse.redirect(`${baseUrl}/?error=session_exchange_failed`);
+      clearTransientOAuthCookies(failResponse);
+      return failResponse;
     }
 
-    log.info(`OAuth flow completed successfully, redirecting`, {
-      destination: sessionToken ? "origin" : "action_link",
+    const response = NextResponse.redirect(`${baseUrl}/`);
+    clearTransientOAuthCookies(response);
+
+    response.cookies.set("praxis_session", sessionToken, {
+      path: "/",
+      maxAge: 60 * 60 * 24 * 7,
+      sameSite: "lax",
+      secure: process.env.NODE_ENV === "production",
+      httpOnly: true,
     });
 
+    log.info("OAuth flow completed successfully");
     return response;
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : "Unknown authorization error";
-    log.error(`OAuth Callback failed`, { error: msg });
-    return NextResponse.redirect(`${baseUrl}/?error=${encodeURIComponent(msg)}`);
+    const msg = err instanceof Error ? redactSecrets(err.message) : "Unknown authorization error";
+    log.error("OAuth Callback failed", { error: msg });
+    const errResponse = NextResponse.redirect(`${baseUrl}/?error=${encodeURIComponent(msg)}`);
+    clearTransientOAuthCookies(errResponse);
+    return errResponse;
   }
 }
 

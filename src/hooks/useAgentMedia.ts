@@ -5,13 +5,20 @@ import { cleanErrorMessage } from "@/lib/utils";
 import type { MediaFileMetadata } from "@/modules/media/types";
 import type { ErrorWithResponsePayload } from "@/types";
 
+const ALLOWED_IMAGE_TYPES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+]);
+const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+
 export function useAgentMedia(token: string | null) {
   const [selectedFiles, setSelectedFiles] = useState<MediaFileMetadata[]>([]);
   const [uploadingCount, setUploadingCount] = useState(0);
   const isUploading = uploadingCount > 0;
   const isHydrated = useRef(false);
 
-  // Hydrate files from localStorage
   useEffect(() => {
     if (typeof window === "undefined") return;
     queueMicrotask(() => {
@@ -19,13 +26,14 @@ export function useAgentMedia(token: string | null) {
       if (savedFiles) {
         try {
           setSelectedFiles(JSON.parse(savedFiles));
-        } catch {}
+        } catch {
+          localStorage.removeItem("praxis_selected_files");
+        }
       }
       isHydrated.current = true;
     });
   }, []);
 
-  // Save selected files changes to localStorage
   useEffect(() => {
     if (typeof window === "undefined" || !isHydrated.current) return;
     if (selectedFiles.length > 0) {
@@ -42,14 +50,28 @@ export function useAgentMedia(token: string | null) {
     setUploadingCount((prev) => prev + 1);
 
     try {
-      const isImage = file.type.startsWith("image/");
-      const isPdf = file.type === "application/pdf" || file.name.endsWith(".pdf");
+      const isImage = ALLOWED_IMAGE_TYPES.has(file.type);
+      const isPdf = file.type === "application/pdf";
 
       if (!isImage && !isPdf) {
-        throw new Error("Unsupported file type. Only images and PDF documents are supported.");
+        throw new Error(
+          "Unsupported file type. Allowed formats: JPEG, PNG, WebP, GIF, and PDF."
+        );
       }
 
-      if (file.size > 20 * 1024 * 1024) {
+      const existingHasImage = selectedFiles.some((f) => f.type.startsWith("image/"));
+      const existingHasPdf = selectedFiles.some((f) => !f.type.startsWith("image/"));
+
+      if ((isPdf && existingHasImage) || (isImage && existingHasPdf)) {
+        throw new Error(
+          "LinkedIn does not allow mixing images and PDF documents in one post."
+        );
+      }
+      if (isPdf && existingHasPdf) {
+        throw new Error("Only one PDF document can be attached per LinkedIn post.");
+      }
+
+      if (file.size > MAX_UPLOAD_BYTES) {
         throw new Error("File size exceeds 20MB limit.");
       }
 

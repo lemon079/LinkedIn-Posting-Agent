@@ -1,30 +1,26 @@
 import { HumanMessage } from "@langchain/core/messages";
-import {
-  createCriticLLM,
-  withStructuredOutputFallbacks,
-} from "../llm/factory";
+import { createCriticLLM, withStructuredOutput } from "../llm/factory";
 import { CritiqueResult, decideCritique } from "../core/schemas";
 export { decideCritique };
 import type { State } from "../core/state";
-
 import { DOMAINS } from "../core/domains";
 import { getCritiquePrompt } from "../core/prompts";
 import { invokeWithRetryAndTimeout } from "../llm/timeout";
+import {
+  MAX_LINKEDIN_POST_CHARS,
+  FALLBACK_CRITIQUE_SCORE,
+  OLLAMA_GENERATION_TIMEOUT_MS,
+} from "@/lib/constants";
 import { logger } from "@/lib/logger";
 import type { RunnableConfig } from "@langchain/core/runnables";
 
-/**
- * Per-provider timeout budget for the critic LLM call.
- * Ollama runs locally; local models (especially reasoning variants) are
- * significantly slower on structured-output workloads than cloud APIs.
- * A 20s cap on Ollama was reliably causing a timeout → fail-open → score 7
- * on every verification run — the critic never actually evaluated anything.
- */
+const CRITIQUE_MAX_OUTPUT_TOKENS = 600;
+
 const CRITIQUE_TIMEOUT_MS: Record<string, number> = {
   gemini: 20_000,
   openai: 20_000,
   anthropic: 20_000,
-  ollama: 90_000,
+  ollama: OLLAMA_GENERATION_TIMEOUT_MS,
 };
 
 function getCritiqueTimeoutMs(provider: string | null | undefined): number {
@@ -32,19 +28,15 @@ function getCritiqueTimeoutMs(provider: string | null | undefined): number {
   return CRITIQUE_TIMEOUT_MS[provider.toLowerCase()] ?? 30_000;
 }
 
-
 const log = logger.child({ module: "Graph:critiqueDraft" });
 
 const getLLMOpts = (state: State, config?: RunnableConfig) => ({
   provider: state.llmProvider || undefined,
-  apiKey: (config?.configurable?.apiKey as string) || state.llmApiKey || undefined,
+  apiKey: (config?.configurable?.apiKey as string) || undefined,
   model: state.llmModel || undefined,
   ollamaBaseUrl: state.ollamaBaseUrl || undefined,
+  maxTokens: CRITIQUE_MAX_OUTPUT_TOKENS,
 });
-
-// =====================================================================
-// 1. DETERMINISTIC CHECKS — run BEFORE the LLM call
-// =====================================================================
 
 export interface DeterministicCheckResult {
   passed: boolean;
@@ -52,6 +44,7 @@ export interface DeterministicCheckResult {
 }
 
 const LINK_PATTERN = /(https?:\/\/|www\.)\S+/i;
+const EMOJI_BULLET_LINE_RE = /^\s*(?:🚀|👉|✅|🔥|💡|⚡|🎯|📌|✨|[1-9]\uFE0F?\u20E3)/;
 const BANNED_PATTERNS = [
   { name: "in today's fast-paced world", pattern: /\bin today's fast-paced world\b/i },
   { name: "here's the thing", pattern: /\bhere's the thing\b/i },
@@ -68,7 +61,7 @@ export function runDeterministicChecks(draft: string): DeterministicCheckResult 
     failures.push("Raw URL in post body — move to [FIRST_COMMENT].");
   }
 
-  if (draft.length > 3000) {
+  if (draft.length > MAX_LINKEDIN_POST_CHARS) {
     failures.push(`Over LinkedIn's 3,000 char limit (${draft.length} chars).`);
   }
 
@@ -79,7 +72,7 @@ export function runDeterministicChecks(draft: string): DeterministicCheckResult 
 
   const emojiBulletLines = draft
     .split("\n")
-    .filter((line) => /^\s*(🚀|👉|✅|🔥)/.test(line)).length;
+    .filter((line) => EMOJI_BULLET_LINE_RE.test(line)).length;
   if (emojiBulletLines >= 3) {
     failures.push("Formulaic emoji-bullet pattern on 3+ lines.");
   }
@@ -87,23 +80,53 @@ export function runDeterministicChecks(draft: string): DeterministicCheckResult 
   return { passed: failures.length === 0, failures };
 }
 
-// =====================================================================
-// 2. EXPLICIT GATING — uses decideCritique imported from core/schemas
-// =====================================================================
+export function selectBetterDraft(
+  prevBestDraft: string,
+  prevBestScore: number,
+  currentDraft: string,
+  currentScore: number,
+  isSyntheticFallback = false
+): { bestDraft: string; bestScore: number; isBetter: boolean } {
+  const prevIsValidLength = prevBestDraft.length > 0 && prevBestDraft.length <= MAX_LINKEDIN_POST_CHARS;
+  const currentIsValidLength = currentDraft.length > 0 && currentDraft.length <= MAX_LINKEDIN_POST_CHARS;
 
-function parseCritiqueFromText(rawText: string): CritiqueResult | null {
+  // Never let an unevaluated synthetic fallback overwrite an already-scored valid draft
+  if (isSyntheticFallback && prevIsValidLength && prevBestScore > 0) {
+    return { bestDraft: prevBestDraft, bestScore: prevBestScore, isBetter: false };
+  }
+
+  let isBetter = false;
+  if (!prevIsValidLength && currentIsValidLength) {
+    isBetter = true;
+  } else if (prevIsValidLength && !currentIsValidLength) {
+    isBetter = false;
+  } else if (currentScore > prevBestScore) {
+    isBetter = true;
+  } else if (currentScore === prevBestScore && currentIsValidLength) {
+    const prevDist = prevBestDraft ? Math.abs(prevBestDraft.length - 1900) : Infinity;
+    const currDist = Math.abs(currentDraft.length - 1900);
+    if (currDist <= prevDist) {
+      isBetter = true;
+    }
+  }
+
+  return {
+    bestDraft: isBetter ? currentDraft : prevBestDraft || currentDraft,
+    bestScore: isBetter ? currentScore : prevBestScore,
+    isBetter,
+  };
+}
+
+export function parseCritiqueFromText(rawText: string): CritiqueResult | null {
   if (!rawText || typeof rawText !== "string") return null;
 
-  // 1. Remove reasoning/think tags (e.g. <think>...</think>)
   let cleaned = rawText.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
 
-  // 2. Remove markdown code fences if present (```json ... ``` or ``` ...)
   const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
   if (fenceMatch && fenceMatch[1]) {
     cleaned = fenceMatch[1].trim();
   }
 
-  // 3. Find outer JSON object boundaries { ... }
   const firstBrace = cleaned.indexOf("{");
   const lastBrace = cleaned.lastIndexOf("}");
   if (firstBrace === -1 || lastBrace <= firstBrace) {
@@ -117,8 +140,10 @@ function parseCritiqueFromText(rawText: string): CritiqueResult | null {
     if (!parsed || typeof parsed !== "object") return null;
 
     const parseScore = (val: unknown, fallback: number): number => {
+      if (val === undefined || val === null || val === "") return fallback;
       let s = typeof val === "number" ? val : parseFloat(String(val));
-      if (isNaN(s) || s < 1) s = fallback;
+      if (isNaN(s)) return fallback;
+      if (s < 1) s = 1;
       if (s > 4) s = 4;
       return Math.round(s);
     };
@@ -191,17 +216,6 @@ function parseCritiqueFromText(rawText: string): CritiqueResult | null {
   }
 }
 
-/**
- * Critic node.
- *
- * Evaluates the current draft against domain-specific quality criteria
- * using withStructuredOutput + CritiqueResult zod schema. After scoring,
- * updates bestDraft/bestScore if this draft beats the previous best.
- *
- * Failure path: if structured output fails, returns a deterministic critique
- * with score 7 (pass threshold) so the pipeline continues to guardrails
- * rather than looping on a broken critic.
- */
 export async function critiqueDraft(state: State, config?: RunnableConfig): Promise<Partial<State>> {
   if (state.error || !state.draft) {
     return {};
@@ -219,17 +233,16 @@ export async function critiqueDraft(state: State, config?: RunnableConfig): Prom
     state.topic ||
     "";
 
-  log.info(`Evaluating draft post`, {
+  log.info("Evaluating draft post", {
     iteration: newCount,
     domain: domainKey,
     draftLengthChars: currentDraft.length,
     hasSourceContext: Boolean(sourceContext),
   });
 
-  // 1. DETERMINISTIC CHECKS — run BEFORE the LLM call
   const det = runDeterministicChecks(currentDraft);
   if (!det.passed) {
-    log.info(`Draft failed deterministic pre-checks, bypassing LLM call`, {
+    log.info("Draft failed deterministic pre-checks, bypassing LLM call", {
       iteration: newCount,
       failures: det.failures,
     });
@@ -255,34 +268,27 @@ export async function critiqueDraft(state: State, config?: RunnableConfig): Prom
       reasons: decision.reasons,
     };
 
-    const prevBestDraft = state.bestDraft || "";
-    const prevBestScore = state.bestScore ?? 0;
-    const prevIsValidLength = prevBestDraft.length > 0 && prevBestDraft.length <= 3000;
-    const currentIsValidLength = currentDraft.length > 0 && currentDraft.length <= 3000;
-
-    let isBetter = false;
-    if (!prevIsValidLength && currentIsValidLength) {
-      isBetter = true;
-    } else if (prevIsValidLength && !currentIsValidLength) {
-      isBetter = false;
-    } else if (detCritique.score > prevBestScore) {
-      isBetter = true;
-    }
+    const selection = selectBetterDraft(
+      state.bestDraft || "",
+      state.bestScore ?? 0,
+      currentDraft,
+      detCritique.score,
+      false
+    );
 
     return {
       critique: detCritique,
       critiqueCount: newCount,
       critiqueScores: [detCritique.score],
-      bestDraft: isBetter ? currentDraft : state.bestDraft || currentDraft,
-      bestScore: isBetter ? detCritique.score : prevBestScore,
+      bestDraft: selection.bestDraft,
+      bestScore: selection.bestScore,
       failedNode: null,
     };
   }
 
-  // 2. LLM CRITIQUE WITH STRUCTURED OUTPUT & FALLBACKS
   try {
     const llm = createCriticLLM(getLLMOpts(state, config));
-    const structuredLLM = withStructuredOutputFallbacks<CritiqueResult>(
+    const structuredLLM = withStructuredOutput<CritiqueResult>(
       llm,
       CritiqueResult,
       state.llmProvider === "ollama" ? { method: "jsonMode" } : undefined
@@ -300,8 +306,9 @@ export async function critiqueDraft(state: State, config?: RunnableConfig): Prom
           maxRetries: 1,
           initialDelayMs: 300,
           deadlineTimestamp: state.deadlineTimestamp,
+          signal: config?.signal,
           onRetry: (attempt, err) => {
-            log.warn(`Critique evaluation retry scheduled`, {
+            log.warn("Critique evaluation retry scheduled", {
               attempt,
               error: err instanceof Error ? err.message : String(err),
               critiqueTimeoutMs,
@@ -310,20 +317,18 @@ export async function critiqueDraft(state: State, config?: RunnableConfig): Prom
         }
       )) as CritiqueResult;
     } catch (invokeErr: unknown) {
-      // If structured output failed to parse raw text (common with Ollama / reasoning models):
       const errText = invokeErr instanceof Error ? invokeErr.message : String(invokeErr);
       const textMatch = errText.match(/Failed to parse\. Text: "([\s\S]*?)"(?:\. Error:|$)/i);
       const rawOutput = (invokeErr as { text?: string }).text || (textMatch ? textMatch[1] : errText);
       const recovered = parseCritiqueFromText(rawOutput);
 
       if (recovered) {
-        log.info(`Successfully recovered critique JSON from output parser exception`, {
+        log.info("Successfully recovered critique JSON from output parser exception", {
           iteration: newCount,
           score: recovered.score,
         });
         critique = recovered;
       } else {
-        // Fallback: direct plain text invocation with JSON enforcement
         try {
           const directOpts = getLLMOpts(state, config);
           const directLlm = createCriticLLM(directOpts);
@@ -335,6 +340,7 @@ export async function critiqueDraft(state: State, config?: RunnableConfig): Prom
               timeoutMs: critiqueTimeoutMs,
               maxRetries: 1,
               deadlineTimestamp: state.deadlineTimestamp,
+              signal: config?.signal,
             }
           );
           const directContent = (directRes as { content?: unknown })?.content;
@@ -346,7 +352,7 @@ export async function critiqueDraft(state: State, config?: RunnableConfig): Prom
                 : "";
           const directRecovered = parseCritiqueFromText(textContent);
           if (directRecovered) {
-            log.info(`Direct prompt critique synthesis succeeded`, {
+            log.info("Direct prompt critique synthesis succeeded", {
               iteration: newCount,
               score: directRecovered.score,
               servingProvider: "primary",
@@ -354,7 +360,7 @@ export async function critiqueDraft(state: State, config?: RunnableConfig): Prom
             critique = directRecovered;
           }
         } catch {
-          // Fall through to deterministic fallback score
+          // Fall through to synthetic fallback
         }
       }
 
@@ -363,7 +369,6 @@ export async function critiqueDraft(state: State, config?: RunnableConfig): Prom
       }
     }
 
-    // 3. APPLY EXPLICIT DECISION GATING
     const decision = decideCritique(det, critique, newCount, 2);
     critique.verdict = decision.verdict;
     critique.reasons = decision.reasons;
@@ -399,34 +404,21 @@ export async function critiqueDraft(state: State, config?: RunnableConfig): Prom
       critique.score = calculatedScore;
     }
 
-    // Track best draft across iterations with validity & sweet-spot tie-breakers
-    const prevBestDraft = state.bestDraft || "";
-    const prevBestScore = state.bestScore ?? 0;
-    const prevIsValidLength = prevBestDraft.length > 0 && prevBestDraft.length <= 3000;
-    const currentIsValidLength = currentDraft.length > 0 && currentDraft.length <= 3000;
-
-    let isBetter = false;
-    if (!prevIsValidLength && currentIsValidLength) {
-      isBetter = true;
-    } else if (prevIsValidLength && !currentIsValidLength) {
-      isBetter = false;
-    } else if (critique.score > prevBestScore) {
-      isBetter = true;
-    } else if (critique.score === prevBestScore && currentIsValidLength) {
-      const prevDist = prevBestDraft ? Math.abs(prevBestDraft.length - 1900) : Infinity;
-      const currDist = Math.abs(currentDraft.length - 1900);
-      if (currDist <= prevDist) {
-        isBetter = true;
-      }
-    }
+    const selection = selectBetterDraft(
+      state.bestDraft || "",
+      state.bestScore ?? 0,
+      currentDraft,
+      critique.score,
+      false
+    );
     const durationMs = Date.now() - startTime;
 
-    log.info(`Critique completed`, {
+    log.info("Critique completed", {
       iteration: newCount,
       score: critique.score,
       verdict: critique.verdict,
-      previousBestScore: prevBestScore,
-      newBestRecorded: isBetter,
+      previousBestScore: state.bestScore ?? 0,
+      newBestRecorded: selection.isBetter,
       durationMs,
     });
 
@@ -434,39 +426,30 @@ export async function critiqueDraft(state: State, config?: RunnableConfig): Prom
       critique,
       critiqueCount: newCount,
       critiqueScores: [critique.score],
-      bestDraft: isBetter ? currentDraft : state.bestDraft || currentDraft,
-      bestScore: isBetter ? critique.score : prevBestScore,
+      bestDraft: selection.bestDraft,
+      bestScore: selection.bestScore,
       failedNode: null,
     };
   } catch (error: unknown) {
     const durationMs = Date.now() - startTime;
     const msg = error instanceof Error ? error.message : "Unknown error";
-    log.warn(`Critique structured output failed, activating fallback score`, {
+    log.warn("Critique structured output failed, activating fallback score", {
       iteration: newCount,
       error: msg,
       durationMs,
     });
 
-    const fallbackScore = 7;
-    const prevBestDraft = state.bestDraft || "";
-    const prevBestScore = state.bestScore || 0;
-    const prevIsValidLength = prevBestDraft.length > 0 && prevBestDraft.length <= 3000;
-    const currentIsValidLength = currentDraft.length > 0 && currentDraft.length <= 3000;
-
-    let isBetter = false;
-    if (!prevIsValidLength && currentIsValidLength) {
-      isBetter = true;
-    } else if (prevIsValidLength && !currentIsValidLength) {
-      isBetter = false;
-    } else if (fallbackScore > prevBestScore) {
-      isBetter = true;
-    } else if (fallbackScore === prevBestScore && currentIsValidLength) {
-      isBetter = true;
-    }
+    const selection = selectBetterDraft(
+      state.bestDraft || "",
+      state.bestScore ?? 0,
+      currentDraft,
+      FALLBACK_CRITIQUE_SCORE,
+      true
+    );
 
     return {
       critique: {
-        score: fallbackScore,
+        score: FALLBACK_CRITIQUE_SCORE,
         hookScore: 3,
         hookReason: "Fallback evaluation",
         authenticityScore: 3,
@@ -484,9 +467,9 @@ export async function critiqueDraft(state: State, config?: RunnableConfig): Prom
         reasons: [],
       },
       critiqueCount: newCount,
-      critiqueScores: [fallbackScore],
-      bestDraft: isBetter ? currentDraft : state.bestDraft || currentDraft,
-      bestScore: isBetter ? fallbackScore : prevBestScore,
+      critiqueScores: [FALLBACK_CRITIQUE_SCORE],
+      bestDraft: selection.bestDraft,
+      bestScore: selection.bestScore,
       failedNode: null,
     };
   }

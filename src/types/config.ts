@@ -1,13 +1,22 @@
 export interface AppConfig {
   GOOGLE_API_KEY: string;
+  OPENAI_API_KEY: string;
+  ANTHROPIC_API_KEY: string;
+  TAVILY_API_KEY: string;
   LINKEDIN_ACCESS_TOKEN: string;
   LINKEDIN_PERSON_URN: string;
   SUPABASE_URL: string;
   SUPABASE_SERVICE_ROLE_KEY: string;
   ENCRYPTION_KEY: string;
+  ENCRYPTION_KEYS: string;
   LINKEDIN_CLIENT_ID: string;
   LINKEDIN_CLIENT_SECRET: string;
   LINKEDIN_REDIRECT_URI: string;
+  NEXT_PUBLIC_SITE_URL: string;
+  UPSTASH_REDIS_REST_URL?: string;
+  UPSTASH_REDIS_REST_TOKEN?: string;
+  LOG_LEVEL: string;
+  LOG_FORMAT: string;
   LANGSMITH_TRACING?: string;
   LANGSMITH_ENDPOINT?: string;
   LANGSMITH_API_KEY?: string;

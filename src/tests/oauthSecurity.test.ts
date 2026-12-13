@@ -6,10 +6,15 @@ import { GET as sessionGet, DELETE as sessionDelete } from "@/app/api/auth/sessi
 import { handleLinkedInCallback, getRequestAuth } from "@/modules/auth";
 import { supabase } from "@/lib/supabase/server";
 
-jest.mock("@/modules/auth", () => ({
-  handleLinkedInCallback: jest.fn(),
-  getRequestAuth: jest.fn(),
-}));
+jest.mock("@/modules/auth", () => {
+  const actualOauth = jest.requireActual("@/modules/auth/oauth");
+  return {
+    handleLinkedInCallback: jest.fn(),
+    getRequestAuth: jest.fn(),
+    resolveTrustedOrigin: actualOauth.resolveTrustedOrigin,
+    resolveLinkedInRedirectUri: actualOauth.resolveLinkedInRedirectUri,
+  };
+});
 
 jest.mock("@/lib/supabase/server", () => ({
   supabase: {
@@ -55,13 +60,41 @@ describe("Secure OAuth Callback (/api/auth/linkedin/callback)", () => {
     expect(location).toContain("error=invalid_oauth_state");
   });
 
+  it("refuses actionLink fallback and redirects to error when verifyOtp fails", async () => {
+    const validState = "valid_random_nonce_fail";
+    (handleLinkedInCallback as jest.Mock).mockResolvedValue({
+      accessToken: "secret_access_token_xyz",
+      personUrn: "urn:li:person:12345",
+      expiresAt: Date.now() + 3600000,
+      actionLink: "https://supabase.example.com/auth/v1/verify?token=leaked",
+      hashedToken: "hash_abcdef_789",
+      email: "user@example.com",
+    });
+
+    (supabase!.auth.verifyOtp as jest.Mock).mockResolvedValue({
+      data: { session: null },
+      error: { message: "OTP verification failed" },
+    });
+
+    const request = new Request(`http://localhost:3000/api/auth/linkedin/callback?code=mock_auth_code&state=${validState}`, {
+      headers: {
+        cookie: `li_oauth_state=${validState}`,
+      },
+    });
+
+    const response = await callbackGet(request);
+    expect(response.status).toBe(307);
+    const location = response.headers.get("location");
+    expect(location).toContain("error=session_exchange_failed");
+    expect(location).not.toContain("supabase.example.com");
+  });
+
   it("clears state cookie, sets secure httpOnly session cookie, and never exposes secrets in client cookies", async () => {
     const validState = "valid_random_nonce_123";
     (handleLinkedInCallback as jest.Mock).mockResolvedValue({
       accessToken: "secret_access_token_xyz",
       personUrn: "urn:li:person:12345",
       expiresAt: Date.now() + 3600000,
-      actionLink: "http://localhost:3000/action_link",
       emailOtp: "123456",
       hashedToken: "hash_abcdef_789",
       email: "user@example.com",
@@ -87,15 +120,12 @@ describe("Secure OAuth Callback (/api/auth/linkedin/callback)", () => {
     expect(response.status).toBe(307);
     expect(response.headers.get("location")).toBe("http://localhost:3000/");
 
-    // Inspect Set-Cookie headers
     const cookies = response.cookies.getAll();
 
-    // 1. li_oauth_state must be cleared (maxAge: 0)
     const stateCookie = cookies.find((c) => c.name === "li_oauth_state");
     expect(stateCookie).toBeDefined();
     expect(stateCookie?.maxAge).toBe(0);
 
-    // 2. praxis_oauth_handoff must NOT exist or be cleared (maxAge: 0)
     const handoffCookie = cookies.find((c) => c.name === "praxis_oauth_handoff");
     if (handoffCookie) {
       expect(handoffCookie.maxAge).toBe(0);
@@ -104,7 +134,6 @@ describe("Secure OAuth Callback (/api/auth/linkedin/callback)", () => {
       expect(handoffCookie.value).not.toContain("hash_abcdef_789");
     }
 
-    // 3. praxis_session must be httpOnly: true, sameSite: "lax"
     const sessionCookie = cookies.find((c) => c.name === "praxis_session");
     expect(sessionCookie).toBeDefined();
     expect(sessionCookie?.value).toBe("supabase_session_jwt_token_999");
@@ -133,9 +162,10 @@ describe("Session Verification Route (/api/auth/session)", () => {
     expect(response.status).toBe(200);
     expect(body.authenticated).toBe(false);
     expect(body.user).toBeNull();
+    expect(body.token).toBeUndefined();
   });
 
-  it("returns authenticated user and token when session cookie is valid", async () => {
+  it("returns authenticated user without leaking raw JWT token in JSON", async () => {
     (getRequestAuth as jest.Mock).mockResolvedValue({
       user: {
         id: "usr_12345",
@@ -156,7 +186,7 @@ describe("Session Verification Route (/api/auth/session)", () => {
     expect(response.status).toBe(200);
     expect(body.authenticated).toBe(true);
     expect(body.user.id).toBe("usr_12345");
-    expect(body.token).toBe("valid_supabase_jwt");
+    expect(body.token).toBeUndefined();
     expect(body.user.user_metadata.name).toBe("Alice");
   });
 

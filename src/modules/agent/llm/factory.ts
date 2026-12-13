@@ -5,6 +5,7 @@ import { ChatOllama } from "@langchain/ollama";
 import type { BaseChatModel } from "@langchain/core/language_models/chat_models";
 import type { Runnable } from "@langchain/core/runnables";
 import type { LLMOptions } from "../types";
+import { DEFAULT_OLLAMA_URL } from "@/lib/constants";
 import { logger } from "@/lib/logger";
 import {
   resolveApiKey,
@@ -15,7 +16,6 @@ import {
 import { validateSafeUrl } from "@/lib/security/urlValidation";
 
 const log = logger.child({ module: "LLM:Factory" });
-
 const ANTHROPIC_MIN_THINKING_BUDGET = 1024;
 
 export { resolveApiKey, MissingApiKeyError, isMaskedOrInvalid, normalizeProvider };
@@ -29,7 +29,7 @@ export const createBaseLLM = (opts: LLMOptions = {}) => {
 
   switch (llmProvider) {
     case "ollama": {
-      const rawUrl = opts.ollamaBaseUrl || "http://localhost:11434";
+      const rawUrl = opts.ollamaBaseUrl || DEFAULT_OLLAMA_URL;
       const validation = validateSafeUrl(rawUrl);
       if (!validation.isValid) {
         log.error("SSRF validation failed for Ollama base URL", { error: validation.error });
@@ -49,7 +49,7 @@ export const createBaseLLM = (opts: LLMOptions = {}) => {
         model: normalizedModel || "gpt-4o",
         temperature,
         apiKey: llmKey,
-        maxRetries: 2, // 2 retries with exponential backoff on the SAME model
+        maxRetries: 0,
         ...(opts.maxTokens ? { maxTokens: opts.maxTokens } : {}),
         ...(reasoningOff ? { reasoning: { effort: "low" as const } } : {}),
       });
@@ -65,7 +65,7 @@ export const createBaseLLM = (opts: LLMOptions = {}) => {
         model: normalizedModel || "claude-3-5-sonnet-latest",
         temperature,
         apiKey: llmKey,
-        maxRetries: 2, // 2 retries with exponential backoff on the SAME model
+        maxRetries: 0,
         ...(opts.maxTokens ? { maxTokens: opts.maxTokens } : {}),
         ...(thinking ? { thinking } : {}),
       });
@@ -84,7 +84,7 @@ export const createBaseLLM = (opts: LLMOptions = {}) => {
       return new ChatGoogle({
         model: normalizedModel || "gemini-3.7-flash",
         temperature,
-        maxRetries: 2, // 2 retries with exponential backoff on the SAME model
+        maxRetries: 0,
         apiKey: llmKey,
         ...(opts.maxTokens ? { maxOutputTokens: opts.maxTokens } : {}),
         ...googleThinking,
@@ -93,20 +93,10 @@ export const createBaseLLM = (opts: LLMOptions = {}) => {
   }
 };
 
-/**
- * Creates the primary LLM instance.
- * Strictly predictable: executes on the SAME model with 2 retries on failure.
- * No silent model-tier downgrade or cross-provider substitution.
- */
 export const createLLM = (opts: LLMOptions = {}) => {
   return createBaseLLM(opts);
 };
 
-/**
- * Critic LLM factory.
- * Enforces the EXACT SAME model and provider as configured for generation.
- * Reasoning tokens are set to 0 for deterministic evaluation.
- */
 export const createCriticLLM = (opts: LLMOptions = {}) => {
   const provider = normalizeProvider(opts.provider);
   const userModel = opts.model || (provider === "gemini" ? "gemini-3.7-flash" : "");
@@ -120,6 +110,14 @@ export const createCriticLLM = (opts: LLMOptions = {}) => {
   });
 };
 
+interface ResponseWithMetadata {
+  response_metadata?: {
+    model_name?: string;
+    model?: string;
+    modelName?: string;
+  };
+}
+
 export function detectServingProvider(
   response: unknown,
   primaryProvider?: string
@@ -129,9 +127,8 @@ export function detectServingProvider(
   model?: string;
 } {
   const norm = normalizeProvider(primaryProvider);
-  if (response && typeof response === "object") {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const meta = (response as any).response_metadata || {};
+  if (response && typeof response === "object" && "response_metadata" in response) {
+    const meta = (response as ResponseWithMetadata).response_metadata || {};
     const rawModel = meta.model_name || meta.model || meta.modelName || "";
     return {
       servingProvider: "primary",
@@ -146,26 +143,33 @@ export function detectServingProvider(
   };
 }
 
-/**
- * Helper that composes .withStructuredOutput() cleanly across runnables.
- */
-export function withStructuredOutputFallbacks<
-  T = Record<string, unknown>,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  Schema = any
->(
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  model: BaseChatModel | Runnable<any, any>,
+interface StructuredOutputCapable {
+  withStructuredOutput: (
+    schema: unknown,
+    options?: Record<string, unknown>
+  ) => Runnable<unknown, unknown>;
+}
+
+function hasWithStructuredOutput(model: unknown): model is StructuredOutputCapable {
+  return (
+    typeof model === "object" &&
+    model !== null &&
+    "withStructuredOutput" in model &&
+    typeof (model as { withStructuredOutput?: unknown }).withStructuredOutput === "function"
+  );
+}
+
+export function withStructuredOutput<T = Record<string, unknown>, Schema = unknown>(
+  model: BaseChatModel | Runnable<unknown, unknown>,
   schema: Schema,
   options?: Parameters<BaseChatModel["withStructuredOutput"]>[1]
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-): Runnable<any, T> {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  if (typeof (model as any).withStructuredOutput === "function") {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    return (model as any).withStructuredOutput(schema as any, options) as Runnable<any, T>;
+): Runnable<unknown, T> {
+  if (hasWithStructuredOutput(model)) {
+    return model.withStructuredOutput(
+      schema,
+      options as Record<string, unknown> | undefined
+    ) as Runnable<unknown, T>;
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return model as unknown as Runnable<any, T>;
+  return model as unknown as Runnable<unknown, T>;
 }

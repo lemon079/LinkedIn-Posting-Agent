@@ -16,6 +16,21 @@ describe("redactSecrets & cleanErrorMessage", () => {
     expect(redactSecrets(raw)).toBe("Failed key [REDACTED_API_KEY]");
   });
 
+  test("redacts Tavily, GitHub, Slack keys and JWT tokens", () => {
+    expect(redactSecrets("Tavily failed tvly-dev-1234567890abcdefghij")).toBe(
+      "Tavily failed [REDACTED_API_KEY]"
+    );
+    expect(redactSecrets("GitHub ghp_1234567890abcdefghijklmnopqrstuvwxyz")).toBe(
+      "GitHub [REDACTED_TOKEN]"
+    );
+    expect(redactSecrets("Slack xoxb-1234567890-abcdefghij")).toBe(
+      "Slack [REDACTED_TOKEN]"
+    );
+    expect(
+      redactSecrets("JWT eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c")
+    ).toBe("JWT [REDACTED_JWT]");
+  });
+
   test("redacts Bearer tokens", () => {
     const raw = "Authorization: Bearer secret_token_1234567890";
     expect(redactSecrets(raw)).toBe("Authorization: Bearer [REDACTED_TOKEN]");

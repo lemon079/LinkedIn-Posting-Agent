@@ -9,12 +9,13 @@ import {
 import { supabase } from "@/lib/supabase/client";
 import { DEFAULT_OLLAMA_URL } from "@/lib/constants";
 import type { User } from "@supabase/supabase-js";
+import { toast } from "sonner";
 
 export function useAgentSettings() {
   const [provider, setProviderState] = useState("gemini");
-  const setProvider = (val: string) => {
+  const setProvider = useCallback((val: string) => {
     setProviderState(val);
-  };
+  }, []);
   const [apiKey, setApiKey] = useState("");
   const [modelName, setModelName] = useState("");
   const [ollamaBaseUrl, setOllamaBaseUrl] = useState(DEFAULT_OLLAMA_URL);
@@ -24,35 +25,25 @@ export function useAgentSettings() {
   const [liTokenExpiresAt, setLiTokenExpiresAt] = useState<number | undefined>(undefined);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
 
-  // Authentication State
   const [user, setUser] = useState<User | null>(null);
   const [token, setToken] = useState<string | null>(null);
   const [isHydrating, setIsHydrating] = useState(true);
-  const pendingOAuth = useRef<{ token: string; urn: string; expiresAt?: number } | null>(null);
   const isHydrated = useRef(false);
+  const hydratedFromServerSession = useRef(false);
 
-  // 0. Primary Hydration: Check HTTP-only server session and intercept legacy OAuth handoffs
   useEffect(() => {
     if (typeof window === "undefined") return;
 
     let isMounted = true;
 
     async function initSession() {
-      // 1. Check server-side HTTP-only session cookie first
       try {
         const sessionData = await fetchAuthSession();
         if (!isMounted) return;
 
         if (sessionData.authenticated && sessionData.user) {
+          hydratedFromServerSession.current = true;
           setUser(sessionData.user as User);
-          if (sessionData.token) {
-            setToken(sessionData.token);
-            if (supabase) {
-              supabase.auth
-                .setSession({ access_token: sessionData.token, refresh_token: "" })
-                .catch(() => {});
-            }
-          }
 
           if (sessionData.settings) {
             if (sessionData.settings.provider) setProviderState(sessionData.settings.provider);
@@ -70,6 +61,11 @@ export function useAgentSettings() {
             setLiToken("••••••••••••");
           }
 
+          localStorage.removeItem("li_token");
+          localStorage.removeItem("li_urn");
+          localStorage.removeItem("li_token_expires_at");
+          localStorage.removeItem("llm_api_key");
+
           isHydrated.current = true;
           setIsHydrating(false);
           return;
@@ -82,36 +78,16 @@ export function useAgentSettings() {
 
       if (!isMounted) return;
 
-      // 2. Check legacy URL search params or fallback handoffs
+      // Scrub any legacy query handoff parameters from URL without persisting plaintext credentials
       const searchParams = new URLSearchParams(window.location.search);
-      const urlHandoff = searchParams.get("auth_handoff");
-      let legacyToken = searchParams.get("li_token");
-      let legacyUrn = searchParams.get("li_urn");
-
-      if (urlHandoff) {
-        try {
-          const parsed = JSON.parse(decodeURIComponent(urlHandoff));
-          if (parsed.token && parsed.urn) {
-            legacyToken = parsed.token;
-            legacyUrn = parsed.urn;
-          }
-        } catch {}
+      if (searchParams.has("auth_handoff") || searchParams.has("li_token") || searchParams.has("li_urn")) {
         const cleanUrl = new URL(window.location.href);
         cleanUrl.searchParams.delete("auth_handoff");
-        window.history.replaceState({}, document.title, cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
-      } else if (legacyToken) {
-        const cleanUrl = new URL(window.location.href);
         cleanUrl.searchParams.delete("li_token");
         cleanUrl.searchParams.delete("li_urn");
         window.history.replaceState({}, document.title, cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
       }
 
-      if (legacyToken && legacyUrn) {
-        setLiToken(legacyToken);
-        setLiUrn(legacyUrn);
-      }
-
-      // 3. Fallback: Check client-side Supabase getSession
       if (supabase) {
         try {
           const { data } = await supabase.auth.getSession();
@@ -119,10 +95,13 @@ export function useAgentSettings() {
             setUser(data.session.user);
             setToken(data.session.access_token);
           }
-        } catch {}
+        } catch (err) {
+          if (process.env.NODE_ENV !== "test") {
+            console.warn("Supabase client session lookup failed:", err);
+          }
+        }
       }
 
-      // Load unauthenticated client preferences from localStorage
       const savedProvider = localStorage.getItem("llm_provider");
       if (savedProvider) setProviderState(savedProvider);
 
@@ -131,6 +110,9 @@ export function useAgentSettings() {
 
       const savedOllama = localStorage.getItem("ollama_base_url");
       if (savedOllama) setOllamaBaseUrl(savedOllama);
+
+      // Ensure legacy plaintext API keys are scrubbed from localStorage
+      localStorage.removeItem("llm_api_key");
 
       isHydrated.current = true;
       setIsHydrating(false);
@@ -143,24 +125,26 @@ export function useAgentSettings() {
     };
   }, []);
 
-  // 1. Fetch user settings from Supabase when token is explicitly refreshed
+  // Fetch user settings only when a client-side Supabase token arrives without server session hydration
   useEffect(() => {
+    if (!token || hydratedFromServerSession.current) return;
+
+    let cancelled = false;
     const fetchSettings = async (t: string) => {
       try {
         const settings = await fetchUserSettings(t);
+        if (cancelled) return;
 
         if (settings.provider) setProvider(settings.provider);
         if (settings.apiKey) setApiKey(settings.apiKey);
         if (settings.modelName) setModelName(settings.modelName);
         if (settings.ollamaBaseUrl) setOllamaBaseUrl(settings.ollamaBaseUrl);
-
         if (settings.liToken) setLiToken(settings.liToken);
         if (settings.liUrn) setLiUrn(settings.liUrn);
         if (settings.liTokenExpiresAt) {
           setLiTokenExpiresAt(settings.liTokenExpiresAt);
         }
 
-        // Clean up sensitive plaintext credentials from localStorage in Cloud Mode
         if (typeof window !== "undefined") {
           localStorage.removeItem("li_token");
           localStorage.removeItem("li_urn");
@@ -168,20 +152,22 @@ export function useAgentSettings() {
           localStorage.removeItem("llm_api_key");
         }
       } catch (err: unknown) {
-        const axiosErr = err as { response?: { status?: number } };
-        if (axiosErr.response?.status === 401) {
+        if (cancelled) return;
+        const apiErr = err as { status?: number; response?: { status?: number } };
+        const status = apiErr.status ?? apiErr.response?.status;
+        if (status === 401) {
           setToken(null);
           setUser(null);
         }
       }
     };
 
-    if (token) {
-      fetchSettings(token);
-    }
-  }, [token]);
+    fetchSettings(token);
+    return () => {
+      cancelled = true;
+    };
+  }, [token, setProvider]);
 
-  // 2. Listen for client-side Supabase auth state changes
   useEffect(() => {
     if (!supabase) return;
 
@@ -197,81 +183,28 @@ export function useAgentSettings() {
     return () => subscription.unsubscribe();
   }, []);
 
-  // 3. Flush pending LinkedIn OAuth credentials once session is ready
-  useEffect(() => {
-    if ((!token && !user) || !pendingOAuth.current) return;
-
-    const { token: oauthToken, urn: oauthUrn, expiresAt } = pendingOAuth.current;
-    pendingOAuth.current = null;
-
-    saveUserSettings(
-      {
-        provider,
-        apiKey,
-        modelName,
-        ollamaBaseUrl,
-        liToken: oauthToken,
-        liUrn: oauthUrn,
-        liTokenExpiresAt: expiresAt,
-      },
-      token || undefined
-    ).catch(() => {});
-  }, [token, user, provider, apiKey, modelName, ollamaBaseUrl]);
-
-  // 4. Dedicated async save settings function with tactile feedback delay
-  const isExplicitSavingRef = useRef(false);
   const handleSaveSettings = useCallback(async () => {
-    isExplicitSavingRef.current = true;
-    const minDelay = new Promise((resolve) => setTimeout(resolve, 500));
+    const minDelay = new Promise((resolve) => setTimeout(resolve, 300));
 
-    try {
-      if (token || user) {
-        await Promise.all([
-          saveUserSettings(
-            { provider, apiKey, modelName, ollamaBaseUrl, liToken, liUrn, liTokenExpiresAt },
-            token || undefined
-          ),
-          minDelay,
-        ]);
-      } else {
-        if (typeof window !== "undefined") {
-          localStorage.setItem("llm_provider", provider);
-          localStorage.setItem("llm_model", modelName);
-          localStorage.setItem("ollama_base_url", ollamaBaseUrl);
-          if (apiKey) localStorage.setItem("llm_api_key", apiKey);
-          if (liUrn) localStorage.setItem("li_urn", liUrn);
-          if (liTokenExpiresAt) localStorage.setItem("li_token_expires_at", String(liTokenExpiresAt));
-        }
-        await minDelay;
+    if (token || user) {
+      await Promise.all([
+        saveUserSettings(
+          { provider, apiKey, modelName, ollamaBaseUrl, liToken, liUrn, liTokenExpiresAt },
+          token || undefined
+        ),
+        minDelay,
+      ]);
+    } else {
+      if (typeof window !== "undefined") {
+        localStorage.setItem("llm_provider", provider);
+        localStorage.setItem("llm_model", modelName);
+        localStorage.setItem("ollama_base_url", ollamaBaseUrl);
+        localStorage.removeItem("llm_api_key");
       }
-    } finally {
-      setTimeout(() => {
-        isExplicitSavingRef.current = false;
-      }, 600);
+      await minDelay;
     }
   }, [token, user, provider, apiKey, modelName, ollamaBaseUrl, liToken, liUrn, liTokenExpiresAt]);
 
-  // Fallback: Save settings locally or to Postgres when settings panel is dismissed without clicking Apply
-  const prevSettingsOpen = useRef(isSettingsOpen);
-  useEffect(() => {
-    if (prevSettingsOpen.current && !isSettingsOpen) {
-      if (!isExplicitSavingRef.current) {
-        if (token || user) {
-          saveUserSettings(
-            { provider, apiKey, modelName, ollamaBaseUrl, liToken, liUrn, liTokenExpiresAt },
-            token || undefined
-          ).catch(() => {});
-        } else {
-          localStorage.setItem("llm_provider", provider);
-          localStorage.setItem("llm_model", modelName);
-          localStorage.setItem("ollama_base_url", ollamaBaseUrl);
-        }
-      }
-    }
-    prevSettingsOpen.current = isSettingsOpen;
-  }, [isSettingsOpen, provider, apiKey, modelName, ollamaBaseUrl, liToken, liUrn, liTokenExpiresAt, token, user]);
-
-  // 5. Atomic Purge / Teardown on Sign-Out
   const handleSignOut = useCallback(async () => {
     setUser(null);
     setToken(null);
@@ -279,6 +212,7 @@ export function useAgentSettings() {
     setLiUrn("");
     setLiTokenExpiresAt(undefined);
     setApiKey("");
+    hydratedFromServerSession.current = false;
 
     if (typeof window !== "undefined") {
       localStorage.removeItem("li_token");
@@ -291,19 +225,27 @@ export function useAgentSettings() {
 
     try {
       await clearAuthSession();
-    } catch {}
+    } catch (err) {
+      console.error("Failed to clear server auth session:", err);
+      toast.error("Signed out locally, but server session clear failed. Refresh to verify.");
+    }
 
     if (supabase) {
-      await supabase.auth.signOut().catch(() => {});
+      try {
+        await supabase.auth.signOut();
+      } catch (err) {
+        console.warn("Supabase client sign-out failed:", err);
+      }
     }
   }, []);
 
-  // 6. Dedicated LinkedIn Disconnect Action
   const handleDisconnectLinkedIn = useCallback(async () => {
     try {
       await disconnectLinkedIn(token || undefined);
     } catch (e) {
       console.error("Failed to disconnect LinkedIn from cloud account:", e);
+      toast.error("Could not disconnect LinkedIn on the server. Please try again.");
+      return;
     }
 
     setLiToken("");

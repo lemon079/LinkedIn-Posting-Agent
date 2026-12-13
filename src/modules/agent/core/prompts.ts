@@ -137,7 +137,7 @@ Instructions:
    - "under-the-hood gotcha and configuration tradeoff"
    - "direct comparison of two architectural approaches"
    Do NOT suggest generic textbook angles like "an overview of X" or melodramatic sob stories.
-6. "tone" — Recommend one of: conversational, authoritative, provocative, reflective. Aim for peer-level authenticity and high signal.`;
+6. "tone" — Recommend one of: conversational, authoritative, vulnerable, provocative, reflective. Aim for peer-level authenticity and high signal.`;
 };
 
 export const getCritiquePrompt = (
@@ -216,10 +216,20 @@ Return your evaluation as structured JSON with flat fields (no nested objects):
 - "domainGroundingScore": integer (1-4) using the Domain Grounding rubric.
 - "domainGroundingReason": string (one sentence citing the specific line/phrase behind domain grounding).
 - "structureScore": integer (1-4) using the Structure rubric.
+- "structureReason": string (one sentence citing the specific line/phrase behind structure).
 - "fabricationFlag": boolean (true if draft contains ANY numbers/metrics/claims not in SOURCE CONTEXT).
 - "contrarianBaitFlag": boolean (true if contrarian framing is manufactured without real evidence).
 - "instructions": direct, tactical rewrite instructions targeting ONLY axes scoring <= 2 or any true flag.`;
 };
+
+function escapePromptDelimiters(input: string): string {
+  return input
+    .replace(/\[DRAFT\]/gi, "[_DRAFT_]")
+    .replace(/\[\/DRAFT\]/gi, "[_/DRAFT_]")
+    .replace(/\[NOTE\]/gi, "[_NOTE_]")
+    .replace(/\[\/NOTE\]/gi, "[_/NOTE_]")
+    .replace(/"""/g, "'''");
+}
 
 export const getRefinePrompt = (
   domainConfig: DomainConfig,
@@ -227,6 +237,8 @@ export const getRefinePrompt = (
   critiqueInstructions: string,
   recentHooks: string[] = []
 ): string => {
+  const safeDraft = escapePromptDelimiters(draft);
+  const safeInstructions = escapePromptDelimiters(critiqueInstructions);
   let prompt = `ROLE & TASK:
 You are an expert LinkedIn ghostwriter and practitioner editor rewriting a draft based on critique feedback. Your goal is to elevate the post into an authentic, scroll-stopping piece that sounds like a seasoned domain practitioner sharing real insights.
 
@@ -235,12 +247,12 @@ DOMAIN SPECIFICS: ${domainConfig.specificityDescription}
 
 CURRENT DRAFT:
 """
-${draft}
+${safeDraft}
 """
 
 CRITIC'S REWRITE INSTRUCTIONS:
 """
-${critiqueInstructions}
+${safeInstructions}
 """
 
 REWRITE CONSTRAINTS & 2026 LINKEDIN FORMATTING:
@@ -290,6 +302,8 @@ export interface ConversationalRefineOptions {
 
 export const getConversationalRefinePrompt = (options: ConversationalRefineOptions): string => {
   const { domainConfig, draft, userInstruction, context, recentHooks = [], preservedHook } = options;
+  const safeDraft = escapePromptDelimiters(draft);
+  const safeInstruction = escapePromptDelimiters(userInstruction);
 
   let prompt = `ROLE & TASK:
 You are an expert LinkedIn editor and practitioner ghostwriter executing a direct user refinement on an existing draft post.
@@ -300,12 +314,12 @@ ORIGINAL CONTEXT: "${context || "None provided"}"
 
 CURRENT DRAFT:
 """
-${draft}
+${safeDraft}
 """
 
 USER'S REFINEMENT INSTRUCTION:
 """
-${userInstruction}
+${safeInstruction}
 """
 
 STRICT ANTI-FABRICATION MANDATE (NON-NEGOTIABLE):

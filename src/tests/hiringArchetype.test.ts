@@ -1,11 +1,14 @@
-import { ARCHETYPE_OPTIONS } from "@/modules/agent/core/schemas";
+import { ARCHETYPE_OPTIONS, type IntakeAnalysis } from "@/modules/agent/core/schemas";
 import { analyzeIntake } from "@/modules/agent/nodes/analyzeIntake";
-import { HIRING_EXEMPLARS } from "@/modules/agent/core/domains";
+import { HIRING_EXEMPLARS, DOMAINS } from "@/modules/agent/core/domains";
 import { getSystemPrompt, getCritiquePrompt } from "@/modules/agent/core/prompts";
-import { DOMAINS } from "@/modules/agent/core/domains";
 import type { State } from "@/modules/agent/core/state";
-
+import type { Runnable } from "@langchain/core/runnables";
 import * as llmService from "@/modules/agent/llm/factory";
+
+function mockStructuredInvoke(impl: jest.Mock): Runnable<unknown, IntakeAnalysis> {
+  return { invoke: impl } as unknown as Runnable<unknown, IntakeAnalysis>;
+}
 
 describe("Task A: Hiring Archetype + Auto-Select Fabrication Fix", () => {
   afterEach(() => {
@@ -37,17 +40,18 @@ describe("Task A: Hiring Archetype + Auto-Select Fabrication Fix", () => {
 
   describe("Auto-Select Anti-Fabrication Routing", () => {
     test("definitional question 'who is a forward deployed engineer?' overrides model 'teardown' output to 'breakdown'", async () => {
-      jest.spyOn(llmService, "withStructuredOutputFallbacks").mockReturnValue({
-        invoke: jest.fn().mockResolvedValue({
-          topic: "who is a forward deployed engineer?",
-          context: "explaining the role, daily work, and expectations",
-          domain: "engineering",
-          angle: "explaining the role",
-          archetype: "teardown", // Model mistakenly selected teardown
-          tone: "authoritative",
-        }),
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      } as any);
+      jest.spyOn(llmService, "withStructuredOutput").mockReturnValue(
+        mockStructuredInvoke(
+          jest.fn().mockResolvedValue({
+            topic: "who is a forward deployed engineer?",
+            context: "explaining the role, daily work, and expectations",
+            domain: "engineering",
+            angle: "explaining the role",
+            archetype: "teardown",
+            tone: "authoritative",
+          })
+        )
+      );
 
       const state: Partial<State> = {
         topic: "who is a forward deployed engineer?",
@@ -62,17 +66,18 @@ describe("Task A: Hiring Archetype + Auto-Select Fabrication Fix", () => {
     });
 
     test("repro case: topic = 'who is a forward deployed engineer?', archetype = 'auto', domain = 'engineering', empty context routes to 'breakdown' and NOT 'teardown'", async () => {
-      jest.spyOn(llmService, "withStructuredOutputFallbacks").mockReturnValue({
-        invoke: jest.fn().mockResolvedValue({
-          topic: "who is a forward deployed engineer?",
-          context: "",
-          domain: "engineering",
-          angle: "role explainer",
-          archetype: "teardown", // Model mistakenly selected teardown
-          tone: "conversational",
-        }),
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      } as any);
+      jest.spyOn(llmService, "withStructuredOutput").mockReturnValue(
+        mockStructuredInvoke(
+          jest.fn().mockResolvedValue({
+            topic: "who is a forward deployed engineer?",
+            context: "",
+            domain: "engineering",
+            angle: "role explainer",
+            archetype: "teardown",
+            tone: "conversational",
+          })
+        )
+      );
 
       const state: Partial<State> = {
         topic: "who is a forward deployed engineer?",
@@ -87,17 +92,18 @@ describe("Task A: Hiring Archetype + Auto-Select Fabrication Fix", () => {
     });
 
     test("repro case: topic = 'what is a forward deployed engineer?', archetype = 'auto', domain = 'engineering', empty context routes to 'breakdown' and NOT 'teardown'", async () => {
-      jest.spyOn(llmService, "withStructuredOutputFallbacks").mockReturnValue({
-        invoke: jest.fn().mockResolvedValue({
-          topic: "what is a forward deployed engineer?",
-          context: "",
-          domain: "engineering",
-          angle: "role explainer",
-          archetype: "teardown", // Model mistakenly selected teardown
-          tone: "conversational",
-        }),
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      } as any);
+      jest.spyOn(llmService, "withStructuredOutput").mockReturnValue(
+        mockStructuredInvoke(
+          jest.fn().mockResolvedValue({
+            topic: "what is a forward deployed engineer?",
+            context: "",
+            domain: "engineering",
+            angle: "role explainer",
+            archetype: "teardown",
+            tone: "conversational",
+          })
+        )
+      );
 
       const state: Partial<State> = {
         topic: "what is a forward deployed engineer?",
@@ -112,17 +118,18 @@ describe("Task A: Hiring Archetype + Auto-Select Fabrication Fix", () => {
     });
 
     test("hiring topic with 'auto' archetype routes to 'hiring'", async () => {
-      jest.spyOn(llmService, "withStructuredOutputFallbacks").mockReturnValue({
-        invoke: jest.fn().mockResolvedValue({
-          topic: "We are hiring a Senior Distributed Systems Engineer",
-          context: "Remote US, Kafka, ClickHouse, 4+ years experience",
-          domain: "engineering",
-          angle: "Team expansion",
-          archetype: "hiring",
-          tone: "conversational",
-        }),
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      } as any);
+      jest.spyOn(llmService, "withStructuredOutput").mockReturnValue(
+        mockStructuredInvoke(
+          jest.fn().mockResolvedValue({
+            topic: "We are hiring a Senior Distributed Systems Engineer",
+            context: "Remote US, Kafka, ClickHouse, 4+ years experience",
+            domain: "engineering",
+            angle: "Team expansion",
+            archetype: "hiring",
+            tone: "conversational",
+          })
+        )
+      );
 
       const state: Partial<State> = {
         topic: "We are hiring a Senior Distributed Systems Engineer",
@@ -136,17 +143,18 @@ describe("Task A: Hiring Archetype + Auto-Select Fabrication Fix", () => {
     });
 
     test("explicit user archetype preference overrides auto-select", async () => {
-      jest.spyOn(llmService, "withStructuredOutputFallbacks").mockReturnValue({
-        invoke: jest.fn().mockResolvedValue({
-          topic: "who is a forward deployed engineer?",
-          context: "comparing FDE vs Solutions Architect",
-          domain: "engineering",
-          angle: "Trade-offs",
-          archetype: "breakdown",
-          tone: "conversational",
-        }),
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      } as any);
+      jest.spyOn(llmService, "withStructuredOutput").mockReturnValue(
+        mockStructuredInvoke(
+          jest.fn().mockResolvedValue({
+            topic: "who is a forward deployed engineer?",
+            context: "comparing FDE vs Solutions Architect",
+            domain: "engineering",
+            angle: "Trade-offs",
+            archetype: "breakdown",
+            tone: "conversational",
+          })
+        )
+      );
 
       const state: Partial<State> = {
         topic: "who is a forward deployed engineer?",
@@ -160,10 +168,9 @@ describe("Task A: Hiring Archetype + Auto-Select Fabrication Fix", () => {
     });
 
     test("surfaces error requiring user input when LLM fails on 'auto' archetype", async () => {
-      jest.spyOn(llmService, "withStructuredOutputFallbacks").mockReturnValue({
-        invoke: jest.fn().mockRejectedValue(new Error("LLM failure")),
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      } as any);
+      jest.spyOn(llmService, "withStructuredOutput").mockReturnValue(
+        mockStructuredInvoke(jest.fn().mockRejectedValue(new Error("LLM failure")))
+      );
 
       const state: Partial<State> = {
         topic: "who is a forward deployed engineer?",

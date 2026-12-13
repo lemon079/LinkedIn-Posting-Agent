@@ -1,4 +1,5 @@
 import type { State } from "../core/state";
+import { classifyAgentError } from "../core/errors";
 import { DOMAIN_OPTIONS, ARCHETYPE_OPTIONS, TONE_OPTIONS } from "../core/schemas";
 import { inferDomain, inferAngle } from "../core/domains";
 import { logger } from "@/lib/logger";
@@ -52,12 +53,14 @@ export async function handleAgentError(
       error: rawError,
     });
 
-    // Preserve the original guardrail error message — it already contains
-    // the correct user-facing text from the guardrail node.
-    return {
-      error: isContentViolation || isServiceUnavailable
+    const errorMessage =
+      isContentViolation || isServiceUnavailable
         ? rawError
-        : `Safety guardrail check failed: ${rawError}. Content blocked.`,
+        : `Safety guardrail check failed: ${rawError}. Content blocked.`;
+
+    return {
+      error: errorMessage,
+      errorDetails: classifyAgentError(errorMessage, "runGuardrails"),
       failedNode: "runGuardrails",
       lastFailedNode: "runGuardrails",
       errorRecoveryCount: currentTotal,
@@ -72,8 +75,10 @@ export async function handleAgentError(
       nodeAttempts: currentNodeCount,
       failedNode,
     });
+    const errorMessage = `Generation encountered an issue in ${failedNode}: ${rawError}`;
     return {
-      error: `Generation encountered an issue in ${failedNode}: ${rawError}`,
+      error: errorMessage,
+      errorDetails: classifyAgentError(rawError, failedNode),
       failedNode,
       lastFailedNode: failedNode,
       errorRecoveryCount: currentTotal,
@@ -102,24 +107,33 @@ export async function handleAgentError(
     }
 
     log.info(`Error Agent repairing intake analysis with explicit/heuristic values`);
-    const domain =
+    const rawDomain =
       state.domain && state.domain !== "auto"
         ? state.domain
         : inferDomain(state.topic || "", state.context || "");
+    const domain = (DOMAIN_OPTIONS as readonly string[]).includes(rawDomain)
+      ? (rawDomain as (typeof DOMAIN_OPTIONS)[number])
+      : "general";
 
     const angle = inferAngle(state.topic || "", state.context || "", domain);
 
-    const archetype =
+    const rawArchetype =
       state.archetype && state.archetype !== "auto"
         ? state.archetype
         : "auto";
+    const archetype = (ARCHETYPE_OPTIONS as readonly string[]).includes(rawArchetype)
+      ? (rawArchetype as (typeof ARCHETYPE_OPTIONS)[number])
+      : "auto";
 
-    const tone =
+    const rawTone =
       state.tone && state.tone.trim()
         ? state.tone
         : state.activeTone && state.activeTone.trim()
           ? state.activeTone
           : "conversational";
+    const tone = (TONE_OPTIONS as readonly string[]).includes(rawTone)
+      ? (rawTone as (typeof TONE_OPTIONS)[number])
+      : "conversational";
 
     return {
       error: null,
@@ -130,16 +144,10 @@ export async function handleAgentError(
       intake: {
         topic: state.topic || "Professional Insights",
         context: state.context || "",
-        domain: (DOMAIN_OPTIONS as readonly string[]).includes(domain)
-          ? (domain as (typeof DOMAIN_OPTIONS)[number])
-          : "general",
+        domain,
         angle,
-        archetype: (ARCHETYPE_OPTIONS as readonly string[]).includes(archetype)
-          ? (archetype as (typeof ARCHETYPE_OPTIONS)[number])
-          : "auto",
-        tone: (TONE_OPTIONS as readonly string[]).includes(tone)
-          ? (tone as (typeof TONE_OPTIONS)[number])
-          : "conversational",
+        archetype,
+        tone,
       },
       activeDomain: domain,
       activeArchetype: archetype,
@@ -231,12 +239,15 @@ export async function handleAgentError(
       failedNode,
       reason: rawError,
     });
+    const classified = classifyAgentError(rawError, "generateDraft");
     return {
       error: "Generation failed — try again.",
       errorDetails: {
-        status: "failed",
-        reason: rawError,
-        retryable: true,
+        ...classified,
+        retryable:
+          classified.code !== "AUTH_ERROR" &&
+          classified.code !== "QUOTA_EXCEEDED" &&
+          classified.code !== "CONTENT_UNSAFE",
       },
       failedNode: "generateDraft",
       lastFailedNode: "generateDraft",
@@ -248,6 +259,7 @@ export async function handleAgentError(
   // If all recovery strategies fail, terminate gracefully with user advice
   return {
     error: `Agent encountered an issue in ${failedNode}: ${rawError}. Please try again or adjust your prompt in Settings.`,
+    errorDetails: classifyAgentError(rawError, failedNode),
     failedNode,
     lastFailedNode: failedNode,
     errorRecoveryCount: currentTotal,

@@ -8,7 +8,6 @@ export interface AuthSessionResponse {
     email?: string;
     user_metadata?: Record<string, unknown>;
   } | null;
-  token: string | null;
   linkedInConnected: boolean;
   settings?: UserSettings | null;
   error?: string;

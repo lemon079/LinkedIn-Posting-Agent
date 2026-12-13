@@ -5,7 +5,6 @@ import { logger } from "@/lib/logger";
 
 const log = logger.child({ module: "SupabaseServer" });
 
-// Initialize the admin/service client if environment variables are provided.
 export const supabase =
   config.SUPABASE_URL && config.SUPABASE_SERVICE_ROLE_KEY
     ? createClient<Database>(config.SUPABASE_URL, config.SUPABASE_SERVICE_ROLE_KEY, {
@@ -16,26 +15,67 @@ export const supabase =
       })
     : null;
 
-// Returns a request-scoped Supabase client forwarding the user's authorization JWT
+export function extractAuthToken(request: Request): string | undefined {
+  const authHeader = request.headers.get("authorization");
+  if (authHeader && authHeader.startsWith("Bearer ")) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer && bearer !== "undefined" && bearer !== "null") {
+      return bearer;
+    }
+  }
+
+  const cookiesHeader = request.headers.get("cookie") || "";
+  const match = cookiesHeader.match(/(?:^|;\s*)(?:praxis_session|sb_access_token)=([^;]+)/);
+  if (match) {
+    try {
+      const cookieToken = decodeURIComponent(match[1]).trim();
+      if (cookieToken && cookieToken !== "undefined" && cookieToken !== "null") {
+        return cookieToken;
+      }
+    } catch {
+      return undefined;
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * Returns a request-scoped Supabase client forwarding the user's authorization JWT.
+ * Fails closed (returns null) when a user token is provided but NEXT_PUBLIC_SUPABASE_ANON_KEY
+ * is missing, preventing silent escalation to SUPABASE_SERVICE_ROLE_KEY.
+ */
 export function getSupabaseClient(token?: string) {
   if (!config.SUPABASE_URL) return null;
 
-  const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-  const apiKey = token && anonKey ? anonKey : config.SUPABASE_SERVICE_ROLE_KEY;
-  if (!apiKey) return null;
+  const anonKey =
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
 
-  const headers: Record<string, string> = {};
   if (token) {
-    headers["Authorization"] = `Bearer ${token}`;
+    if (!anonKey) {
+      log.error("NEXT_PUBLIC_SUPABASE_ANON_KEY is missing; refusing to escalate user request to service-role client");
+      return null;
+    }
+    return createClient<Database>(config.SUPABASE_URL, anonKey, {
+      auth: {
+        autoRefreshToken: false,
+        persistSession: false,
+      },
+      global: {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      },
+    });
   }
 
-  return createClient<Database>(config.SUPABASE_URL, apiKey, {
+  if (!config.SUPABASE_SERVICE_ROLE_KEY) return null;
+
+  return createClient<Database>(config.SUPABASE_URL, config.SUPABASE_SERVICE_ROLE_KEY, {
     auth: {
       autoRefreshToken: false,
       persistSession: false,
-    },
-    global: {
-      headers,
     },
   });
 }
@@ -45,21 +85,8 @@ export async function verifyAuth(request: Request): Promise<User | null> {
     return null;
   }
 
-  let token: string | undefined;
-  const authHeader = request.headers.get("authorization");
-  if (authHeader && authHeader.startsWith("Bearer ")) {
-    token = authHeader.split(" ")[1];
-  }
-
-  if (!token || token === "undefined" || token === "null") {
-    const cookiesHeader = request.headers.get("cookie") || "";
-    const match = cookiesHeader.match(/(?:^|;\s*)(?:praxis_session|sb_access_token)=([^;]+)/);
-    if (match) {
-      token = decodeURIComponent(match[1]);
-    }
-  }
-
-  if (!token || token === "undefined" || token === "null") {
+  const token = extractAuthToken(request);
+  if (!token) {
     return null;
   }
 
@@ -70,7 +97,7 @@ export async function verifyAuth(request: Request): Promise<User | null> {
     } = await supabase.auth.getUser(token);
 
     if (error || !user) {
-      log.warn("Bearer token validation failed", { error: error?.message || "User not found" });
+      log.warn("Auth token validation failed", { error: error?.message || "User not found" });
       return null;
     }
 

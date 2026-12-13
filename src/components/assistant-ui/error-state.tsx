@@ -1,7 +1,7 @@
 "use client";
 
 import React, { type ComponentProps } from "react";
-import { CircleAlertIcon, RefreshCwIcon } from "lucide-react";
+import { CircleAlertIcon, RefreshCwIcon, Settings2, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { parseApiError } from "@/lib/errors";
 
@@ -13,6 +13,9 @@ export interface ErrorStateProps extends Omit<
   detail: string;
   retrying: boolean;
   onRetry: () => void;
+  onDismiss?: () => void;
+  onOpenSettings?: () => void;
+  suggestSettings?: boolean;
 }
 
 export function ErrorState({
@@ -20,6 +23,9 @@ export function ErrorState({
   detail,
   retrying,
   onRetry,
+  onDismiss,
+  onOpenSettings,
+  suggestSettings,
   className,
   ...props
 }: ErrorStateProps) {
@@ -61,14 +67,37 @@ export function ErrorState({
           {detail}
         </p>
       </div>
-      <button
-        type="button"
-        onClick={onRetry}
-        className="ms-auto flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium text-red-600 transition-colors hover:bg-red-500/10 dark:text-red-400 cursor-pointer shrink-0"
-      >
-        <RefreshCwIcon className="size-3" />
-        Retry
-      </button>
+      <div className="ms-auto flex items-center gap-1 shrink-0">
+        {suggestSettings && onOpenSettings && (
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            className="flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium text-red-700 transition-colors hover:bg-red-500/10 dark:text-red-300 cursor-pointer"
+          >
+            <Settings2 className="size-3" />
+            Settings
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={onRetry}
+          className="flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium text-red-600 transition-colors hover:bg-red-500/10 dark:text-red-400 cursor-pointer"
+        >
+          <RefreshCwIcon className="size-3" />
+          Retry
+        </button>
+        {onDismiss && (
+          <button
+            type="button"
+            onClick={onDismiss}
+            aria-label="Dismiss error"
+            title="Dismiss error"
+            className="p-1 rounded-full text-red-500/70 hover:text-red-700 hover:bg-red-500/10 transition-colors cursor-pointer"
+          >
+            <X className="size-3.5" />
+          </button>
+        )}
+      </div>
     </div>
   );
 }
@@ -81,12 +110,11 @@ export interface AssistantErrorStateProps extends React.HTMLAttributes<HTMLDivEl
   className?: string;
 }
 
-/**
- * Backward-compatible wrapper delegating to assistant-ui's standard ErrorState.
- */
 export const AssistantErrorState: React.FC<AssistantErrorStateProps> = ({
   error,
   onRetry,
+  onDismiss,
+  onOpenSettings,
   className,
   ...props
 }) => {
@@ -102,6 +130,9 @@ export const AssistantErrorState: React.FC<AssistantErrorStateProps> = ({
       detail={detail}
       retrying={false}
       onRetry={onRetry ?? (() => {})}
+      onDismiss={onDismiss}
+      onOpenSettings={onOpenSettings}
+      suggestSettings={parsed.suggestSettings}
       className={className}
       {...props}
     />

@@ -1,6 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { logger } from "@/lib/logger";
-import { safeDecrypt, encrypt } from "@/modules/auth/crypto";
+import { safeDecrypt, encrypt } from "@/lib/security/crypto";
 import { DEFAULT_OLLAMA_URL } from "@/lib/constants";
 import { refreshLinkedInAccessToken } from "@/modules/linkedin/token";
 import type { Database } from "@/types/database.types";
@@ -53,20 +53,20 @@ export function buildSettingsUpsert(
 ): UserSettingsInsert {
   const updateData: UserSettingsInsert = {
     user_id: userId,
-    llm_provider: settings.provider || "",
-    llm_model: settings.modelName || "",
+    llm_provider: settings.provider || null,
+    llm_model: settings.modelName || null,
     ollama_base_url: settings.ollamaBaseUrl || DEFAULT_OLLAMA_URL,
     updated_at: new Date().toISOString(),
   };
 
   if (settings.apiKey !== undefined && settings.apiKey !== "••••••••••••") {
-    updateData.encrypted_api_key = settings.apiKey ? encrypt(settings.apiKey) : "";
+    updateData.encrypted_api_key = settings.apiKey ? encrypt(settings.apiKey) : null;
   }
   if (settings.liToken !== undefined && settings.liToken !== "••••••••••••") {
-    updateData.encrypted_linkedin_token = settings.liToken ? encrypt(settings.liToken) : "";
+    updateData.encrypted_linkedin_token = settings.liToken ? encrypt(settings.liToken) : null;
   }
   if (settings.liUrn !== undefined) {
-    updateData.linkedin_urn = settings.liUrn || "";
+    updateData.linkedin_urn = settings.liUrn || null;
   }
   if (settings.liTokenExpiresAt !== undefined) {
     updateData.linkedin_token_expires_at = settings.liTokenExpiresAt || null;
@@ -83,36 +83,24 @@ export async function saveLinkedInCredentials(
   liRefreshToken?: string | null,
   expiresAt?: number | null
 ): Promise<void> {
-  const updatePayload: UserSettingsUpdate = {
+  const upsertPayload: UserSettingsInsert = {
+    user_id: userId,
     encrypted_linkedin_token: encrypt(liToken),
-    linkedin_urn: liUrn,
+    linkedin_urn: liUrn || null,
     updated_at: new Date().toISOString(),
   };
 
   if (liRefreshToken !== undefined) {
-    updatePayload.encrypted_linkedin_refresh_token = liRefreshToken ? encrypt(liRefreshToken) : null;
+    upsertPayload.encrypted_linkedin_refresh_token = liRefreshToken ? encrypt(liRefreshToken) : null;
   }
   if (expiresAt !== undefined) {
-    updatePayload.linkedin_token_expires_at = expiresAt ?? null;
+    upsertPayload.linkedin_token_expires_at = expiresAt ?? null;
   }
 
-  const existing = await fetchUserSettingsRow(client, userId);
-  if (existing) {
-    const { error } = await client
-      .from("user_settings")
-      .update(updatePayload)
-      .eq("user_id", userId);
-    if (error) throw new Error(error.message);
-  } else {
-    const insertPayload: UserSettingsInsert = {
-      user_id: userId,
-      ...updatePayload,
-    };
-    const { error } = await client
-      .from("user_settings")
-      .insert(insertPayload);
-    if (error) throw new Error(error.message);
-  }
+  const { error } = await client
+    .from("user_settings")
+    .upsert(upsertPayload, { onConflict: "user_id" });
+  if (error) throw new Error(error.message);
 }
 
 export async function disconnectLinkedInCredentials(
@@ -142,20 +130,11 @@ export async function saveUserSettings(
   userId: string,
   settings: UserSettings
 ): Promise<void> {
-  const updateData = buildSettingsUpsert(userId, settings);
-  const existing = await fetchUserSettingsRow(client, userId);
-  if (existing) {
-    const { error } = await client
-      .from("user_settings")
-      .update(updateData)
-      .eq("user_id", userId);
-    if (error) throw new Error(error.message);
-  } else {
-    const { error } = await client
-      .from("user_settings")
-      .insert(updateData);
-    if (error) throw new Error(error.message);
-  }
+  const upsertData = buildSettingsUpsert(userId, settings);
+  const { error } = await client
+    .from("user_settings")
+    .upsert(upsertData, { onConflict: "user_id" });
+  if (error) throw new Error(error.message);
 }
 
 function getHeaderValue(request: Request, name: string): string | undefined {
@@ -191,28 +170,19 @@ function getHeaderValue(request: Request, name: string): string | undefined {
   return undefined;
 }
 
-function readHeaderCredentials(request: Request): AgentCredentials {
+function readLlmHeaderCredentials(request: Request): Pick<AgentCredentials, "provider" | "apiKey" | "model" | "ollamaUrl"> {
   return {
     provider: getHeaderValue(request, "x-llm-provider"),
     apiKey: getHeaderValue(request, "x-llm-api-key"),
     model: getHeaderValue(request, "x-llm-model"),
     ollamaUrl: getHeaderValue(request, "x-ollama-base-url"),
-    liToken: getHeaderValue(request, "x-linkedin-token"),
-    liUrn: getHeaderValue(request, "x-linkedin-urn"),
   };
 }
 
-function mergeDbCredentials(
-  creds: AgentCredentials,
-  row: UserSettingsRow
-): AgentCredentials {
+function readLinkedInHeaderCredentials(request: Request): Pick<AgentCredentials, "liToken" | "liUrn"> {
   return {
-    provider: creds.provider || row.llm_provider || undefined,
-    apiKey: creds.apiKey || (row.encrypted_api_key ? safeDecrypt(row.encrypted_api_key) : undefined),
-    model: creds.model || row.llm_model || undefined,
-    ollamaUrl: creds.ollamaUrl || row.ollama_base_url || undefined,
-    liToken: creds.liToken || (row.encrypted_linkedin_token ? safeDecrypt(row.encrypted_linkedin_token) : undefined),
-    liUrn: creds.liUrn || row.linkedin_urn || undefined,
+    liToken: getHeaderValue(request, "x-linkedin-token"),
+    liUrn: getHeaderValue(request, "x-linkedin-urn"),
   };
 }
 
@@ -220,14 +190,57 @@ export async function resolveAgentCredentials(
   request: Request,
   client: SupabaseClient<Database> | null,
   userId: string | undefined
-): Promise<AgentCredentials> {
-  let creds = readHeaderCredentials(request);
+): Promise<Pick<AgentCredentials, "provider" | "apiKey" | "model" | "ollamaUrl">> {
+  const headerCreds = readLlmHeaderCredentials(request);
+  let creds = { ...headerCreds };
 
   if (client && userId) {
     try {
       const row = await fetchUserSettingsRow(client, userId);
       if (row) {
-        creds = mergeDbCredentials(creds, row);
+        creds = {
+          provider: creds.provider || row.llm_provider || undefined,
+          apiKey: creds.apiKey || (row.encrypted_api_key ? safeDecrypt(row.encrypted_api_key) : undefined),
+          model: creds.model || row.llm_model || undefined,
+          ollamaUrl: creds.ollamaUrl || row.ollama_base_url || undefined,
+        };
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Unknown error";
+      log.error(`Error resolving LLM settings for user ${userId}`, { userId, error: msg });
+    }
+  }
+
+  const rawProvider = creds.provider || "gemini";
+  if (userId && rawProvider.toLowerCase() !== "ollama") {
+    try {
+      creds.apiKey = resolveApiKey(rawProvider, {
+        explicitKey: headerCreds.apiKey,
+        userKey: creds.apiKey,
+      });
+    } catch {
+      // Leave creds.apiKey unset so downstream callers handle MissingApiKeyError
+    }
+  }
+
+  return creds;
+}
+
+export async function resolveLinkedInCredentials(
+  request: Request,
+  client: SupabaseClient<Database> | null,
+  userId: string | undefined
+): Promise<Pick<AgentCredentials, "liToken" | "liUrn">> {
+  const creds = readLinkedInHeaderCredentials(request);
+
+  if (client && userId) {
+    try {
+      const row = await fetchUserSettingsRow(client, userId);
+      if (row) {
+        creds.liToken =
+          creds.liToken ||
+          (row.encrypted_linkedin_token ? safeDecrypt(row.encrypted_linkedin_token) : undefined);
+        creds.liUrn = creds.liUrn || row.linkedin_urn || undefined;
 
         // Proactive automated token refresh: refresh if within 7 days of expiration
         if (row.encrypted_linkedin_refresh_token && row.linkedin_token_expires_at) {
@@ -261,32 +274,9 @@ export async function resolveAgentCredentials(
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Unknown error";
-      log.error(`Error resolving settings for user ${userId}`, { userId, error: msg });
-    }
-  }
-
-  const rawProvider = creds.provider || "gemini";
-  if (rawProvider.toLowerCase() !== "ollama") {
-    try {
-      const headerKey = readHeaderCredentials(request).apiKey;
-      creds.apiKey = resolveApiKey(rawProvider, {
-        explicitKey: headerKey,
-        userKey: creds.apiKey,
-      });
-    } catch {
-      // If no valid key is resolved yet, leave creds.apiKey as is or undefined
-      // so downstream callers (like factory or draft route) can handle MissingApiKeyError appropriately
+      log.error(`Error resolving LinkedIn credentials for user ${userId}`, { userId, error: msg });
     }
   }
 
   return creds;
-}
-
-export async function resolveLinkedInCredentials(
-  request: Request,
-  client: SupabaseClient<Database> | null,
-  userId: string | undefined
-): Promise<Pick<AgentCredentials, "liToken" | "liUrn">> {
-  const creds = await resolveAgentCredentials(request, client, userId);
-  return { liToken: creds.liToken, liUrn: creds.liUrn };
 }

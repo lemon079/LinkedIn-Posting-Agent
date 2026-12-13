@@ -32,10 +32,14 @@ export interface FinalStreamEvent {
     strengths: string[];
     weaknesses: string[];
     instructions: string;
-    hook?: { score: number; reason: string };
-    authenticity?: { score: number; reason: string };
-    domainGrounding?: { score: number; reason: string };
-    structure?: { score: number; reason: string };
+    hookScore?: number;
+    hookReason?: string;
+    authenticityScore?: number;
+    authenticityReason?: string;
+    domainGroundingScore?: number;
+    domainGroundingReason?: string;
+    structureScore?: number;
+    structureReason?: string;
     fabricationFlag?: boolean;
     contrarianBaitFlag?: boolean;
     verdict?: "pass" | "refine" | "needs_human_review";
@@ -45,6 +49,8 @@ export interface FinalStreamEvent {
   alternativeHooks?: HookOption[];
   changeNote?: string;
   intent?: "refine" | "new_post" | "question" | "missing_metric";
+  webSearchResults?: Array<{ title: string; domain: string }>;
+  webSearchQueries?: string[];
   webSearchSkippedReason?: string | null;
 }
 

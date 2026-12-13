@@ -3,6 +3,7 @@ import { getRequestAuth } from "@/modules/auth";
 import { fetchUserSettingsRow, mapRowToUserSettings } from "@/modules/user";
 import { supabase } from "@/lib/supabase/server";
 import { logger } from "@/lib/logger";
+import { redactSecrets } from "@/lib/utils";
 
 const log = logger.child({ module: "API-AuthSession" });
 
@@ -10,11 +11,11 @@ export const dynamic = "force-dynamic";
 
 export async function GET(request: Request) {
   try {
-    const { user, token, client, authError } = await getRequestAuth(request);
+    const { user, client, authError } = await getRequestAuth(request);
 
     if (authError || !user) {
       return NextResponse.json(
-        { authenticated: false, user: null, token: null },
+        { authenticated: false, user: null, linkedInConnected: false },
         { headers: { "Cache-Control": "no-store, max-age=0" } }
       );
     }
@@ -41,7 +42,12 @@ export async function GET(request: Request) {
             if (row) {
               settings = mapRowToUserSettings(row);
             }
-          } catch {}
+          } catch (fallbackErr) {
+            log.warn("Fallback settings fetch also failed", {
+              userId: user.id,
+              error: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
+            });
+          }
         }
       }
     }
@@ -54,17 +60,16 @@ export async function GET(request: Request) {
           email: user.email,
           user_metadata: user.user_metadata || {},
         },
-        token: token || null,
         linkedInConnected: Boolean(settings?.linkedInConnected),
         settings,
       },
       { headers: { "Cache-Control": "no-store, max-age=0" } }
     );
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : "Failed to load session";
+    const msg = err instanceof Error ? redactSecrets(err.message) : "Failed to load session";
     log.error("Exception loading auth session", { error: msg });
     return NextResponse.json(
-      { authenticated: false, user: null, error: msg },
+      { authenticated: false, user: null, linkedInConnected: false, error: msg },
       { status: 500, headers: { "Cache-Control": "no-store, max-age=0" } }
     );
   }

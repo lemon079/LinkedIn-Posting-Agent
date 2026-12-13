@@ -40,24 +40,31 @@ describe("researchGrounding Node", () => {
     bestDraft: "",
     bestScore: 0,
     postContent: null,
-    postUrl: null,
     retries: 0,
     error: null,
     failedNode: null,
     lastFailedNode: null,
     errorRecoveryCount: 0,
     nodeRecoveryCounts: {},
-    mediaFiles: null,
     llmProvider: null,
     llmModel: null,
-    llmApiKey: null,
     ollamaBaseUrl: null,
-    linkedinToken: null,
-    linkedinUrn: null,
     userId: null,
+    webSearchEnabled: true,
     deadlineTimestamp: null,
     rawLlmResponse: null,
     ...overrides,
+  });
+
+  it("skips search cleanly when webSearchEnabled is false", async () => {
+    const invokeSpy = jest.spyOn(webSearchModule.webSearchTool, "invoke");
+    const state = createBaseState({ webSearchEnabled: false });
+    const result = await researchGrounding(state);
+
+    expect(invokeSpy).not.toHaveBeenCalled();
+    expect(result.searchContext).toBe("");
+    expect(result.webSearchResults).toEqual([]);
+    expect(result.webSearchSkippedReason).toBeNull();
   });
 
   it("returns empty object if state.error is already set", async () => {

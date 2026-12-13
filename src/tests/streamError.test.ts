@@ -15,6 +15,16 @@ jest.mock("@/lib/supabase/client", () => ({
   },
 }));
 
+// Mock server session fetch to prevent real localhost XHR timer in jsdom
+jest.mock("@/lib/api", () => ({
+  ...jest.requireActual("@/lib/api"),
+  fetchAuthSession: jest.fn().mockResolvedValue({
+    authenticated: false,
+    user: null,
+    linkedInConnected: false,
+  }),
+}));
+
 function createMockSseAxiosResponse(events: Array<Record<string, unknown> | string>) {
   const encoder = new TextEncoder();
   const textChunks = events.map((e) =>

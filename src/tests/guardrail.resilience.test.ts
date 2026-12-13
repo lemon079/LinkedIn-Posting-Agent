@@ -24,7 +24,6 @@ const makeState = (overrides: Partial<State> = {}): State =>
     failedNode: null,
     lastFailedNode: null,
     llmProvider: "gemini",
-    llmApiKey: "test-key",
     llmModel: "gemini-3.7-flash",
     deadlineTimestamp: null,
     ...overrides,

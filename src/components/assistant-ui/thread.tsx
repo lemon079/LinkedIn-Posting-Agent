@@ -44,7 +44,9 @@ export const AssistantThread: React.FC<AssistantThreadProps> = ({
   onPublish,
   onDiscard,
   onRetry,
+  onOpenSettings,
   error,
+  onDismissError,
   reasoningSteps,
   alternativeHooks = [],
   onApplyHook,
@@ -110,22 +112,30 @@ export const AssistantThread: React.FC<AssistantThreadProps> = ({
   useEffect(() => {
     if (!isGenerating || !targetText) return;
 
-    let frameId: number;
+    let frameId: number | null = null;
     const streamChars = () => {
+      let shouldContinue = false;
       setStreamingSlice((prev) => {
         if (prev >= targetText.length) {
+          shouldContinue = false;
           return targetText.length;
         }
         const delta = targetText.length - prev;
         const step = delta > 60 ? 8 : delta > 20 ? 4 : delta > 5 ? 2 : 1;
-        return Math.min(targetText.length, prev + step);
+        const next = Math.min(targetText.length, prev + step);
+        shouldContinue = next < targetText.length;
+        return next;
       });
-      frameId = requestAnimationFrame(streamChars);
+      if (shouldContinue) {
+        frameId = requestAnimationFrame(streamChars);
+      }
     };
 
     frameId = requestAnimationFrame(streamChars);
 
-    return () => cancelAnimationFrame(frameId);
+    return () => {
+      if (frameId !== null) cancelAnimationFrame(frameId);
+    };
   }, [isGenerating, targetText]);
 
   // Complete streaming callback when generation finishes
@@ -164,35 +174,28 @@ export const AssistantThread: React.FC<AssistantThreadProps> = ({
     return Math.max(1, Math.ceil(words / 200));
   }, [currentText]);
 
-  // Hook Lab Audition options
+  // Hook Lab Audition options strictly derived from model-generated alternativeHooks
   const hookOptions = useMemo(() => {
-    const metricHook = alternativeHooks.find((h) => h.type === "metric");
-    const contrarianHook = alternativeHooks.find((h) => h.type === "contrarian");
-    const incidentHook = alternativeHooks.find((h) => h.type === "incident");
+    const iconByType = {
+      metric: { label: "Metric", icon: BarChart3 },
+      contrarian: { label: "Contrarian", icon: Flame },
+      incident: { label: "Incident", icon: Wrench },
+      hiring: { label: "Hiring", icon: BarChart3 },
+      curiosity: { label: "Curiosity", icon: Flame },
+      question: { label: "Question", icon: Wrench },
+    } as const;
 
-    return [
-      {
-        id: "metric",
-        label: "📊 Metric",
-        icon: BarChart3,
-        hook: metricHook?.hook || null,
-        fallbackText: "We improved system throughput by 3.4x with a single query pattern change:",
-      },
-      {
-        id: "contrarian",
-        label: "🥊 Contrarian",
-        icon: Flame,
-        hook: contrarianHook?.hook || null,
-        fallbackText: "Stop rewriting code in Rust when your database indexing is the real bottleneck.",
-      },
-      {
-        id: "incident",
-        label: "🛠️ Incident",
-        icon: Wrench,
-        hook: incidentHook?.hook || null,
-        fallbackText: "Last Thursday at 2:00 AM, our caching tier dropped 90% of requests. Here's why:",
-      },
-    ];
+    return alternativeHooks
+      .filter((h) => h && typeof h.hook === "string" && h.hook.trim().length > 0)
+      .map((h, idx) => {
+        const meta = iconByType[h.type] || { label: h.type, icon: Flame };
+        return {
+          id: `${h.type}-${idx}`,
+          label: meta.label,
+          icon: meta.icon,
+          hook: h.hook.trim(),
+        };
+      });
   }, [alternativeHooks]);
 
   const handleHookSelect = (hookText: string) => {
@@ -328,17 +331,15 @@ export const AssistantThread: React.FC<AssistantThreadProps> = ({
           </div>
         </div>
 
-        {/* Compact Inline Hook Lab Chips (no full row, no 'HOOK LAB:' label row) */}
-        {alternativeHooks && alternativeHooks.length > 0 && currentText && !isGenerating && onApplyHook && (
+        {hookOptions.length > 0 && currentText && !isGenerating && onApplyHook && (
           <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
             {hookOptions.map((opt) => {
-              const targetText = opt.hook || opt.fallbackText;
-              const isMatching = currentText.trim().startsWith(targetText.trim());
+              const isMatching = currentText.trim().startsWith(opt.hook);
               return (
                 <button
                   key={opt.id}
                   type="button"
-                  onClick={() => handleHookSelect(targetText)}
+                  onClick={() => handleHookSelect(opt.hook)}
                   className={cn(
                     "px-2 py-0.5 rounded-full text-[11px] font-medium border transition cursor-pointer flex items-center gap-1 select-none",
                     isMatching
@@ -366,6 +367,9 @@ export const AssistantThread: React.FC<AssistantThreadProps> = ({
           }
           retrying={isRetrying && Boolean(isGenerating)}
           onRetry={handleRetry}
+          onDismiss={onDismissError}
+          onOpenSettings={onOpenSettings}
+          suggestSettings={activeError?.suggestSettings}
           className="w-full"
         />
       )}
@@ -404,6 +408,7 @@ export const AssistantThread: React.FC<AssistantThreadProps> = ({
               draftText={currentText}
               selectedFiles={selectedFiles}
               user={user}
+              isStreaming={isGenerating}
               showFoldMarker={false}
               onRemoveFile={handleRemoveFile}
             />

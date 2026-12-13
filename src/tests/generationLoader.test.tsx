@@ -8,23 +8,12 @@ import { GenerationLoader, MatrixLoader } from "@/components/assistant-ui/loadin
 import { ElementsTimeline } from "@/components/assistant-ui/elements-timeline";
 import { AssistantThread } from "@/components/assistant-ui/thread";
 
-// Mock @assistant-ui/react for test control
-jest.mock("@assistant-ui/react", () => ({
-  AssistantRuntimeProvider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
-  useLocalRuntime: jest.fn().mockReturnValue({}),
-  useAuiState: jest.fn(),
-}));
-
 // Mock react-markdown and markdown components
 jest.mock("react-markdown", () => {
   return function MockReactMarkdown({ children }: { children: string }) {
     return <>{children}</>;
   };
 });
-jest.mock("@assistant-ui/react-markdown", () => ({
-  MarkdownTextPrimitive: ({ children }: { children?: React.ReactNode }) => <div>{children}</div>,
-}));
-jest.mock("@assistant-ui/react-markdown/styles/dot.css", () => ({}));
 jest.mock("remark-gfm", () => () => {});
 
 describe("MatrixLoader and GenerationLoader Components", () => {

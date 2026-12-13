@@ -12,12 +12,16 @@ import { sanitizeUrl, redactSecrets } from "@/lib/utils";
 import { validateSafeUrl } from "@/lib/security/urlValidation";
 
 const log = logger.child({ module: "LinkedInAPI" });
+const LINKEDIN_HTTP_TIMEOUT_MS = 15_000;
+const LINKEDIN_UPLOAD_TIMEOUT_MS = 30_000;
 
 function getAxiosError(err: unknown): string {
   if (axios.isAxiosError(err)) {
     const status = err.response?.status;
     const data = err.response?.data;
-    return `${status}: ${typeof data === "object" ? JSON.stringify(data) : String(data || err.message)}`;
+    return redactSecrets(
+      `${status}: ${typeof data === "object" ? JSON.stringify(data) : String(data || err.message)}`
+    );
   }
   return redactSecrets(String(err));
 }
@@ -43,7 +47,11 @@ async function registerUpload(mediaFile: MediaFileMetadata, authorUrn: string, t
     },
   };
 
-  log.info(`Registering upload for media asset`, { fileName: mediaFile.name, mimeType: mediaFile.type, authorUrn });
+  log.info("Registering upload for media asset", {
+    fileName: mediaFile.name,
+    mimeType: mediaFile.type,
+    authorUrn,
+  });
   try {
     const registerResponse = await axios.post(registerUrl, registerPayload, {
       headers: {
@@ -51,6 +59,8 @@ async function registerUpload(mediaFile: MediaFileMetadata, authorUrn: string, t
         "Content-Type": "application/json",
         "X-Restli-Protocol-Version": "2.0.0",
       },
+      timeout: LINKEDIN_HTTP_TIMEOUT_MS,
+      maxRedirects: 0,
     });
 
     const registerData = registerResponse.data;
@@ -58,9 +68,10 @@ async function registerUpload(mediaFile: MediaFileMetadata, authorUrn: string, t
       throw new Error("Invalid registerUpload response from LinkedIn (missing value).");
     }
 
-    const uploadUrl = registerData.value.uploadMechanism?.[
-      "com.linkedin.digitalmedia.uploading.MediaUploadHttpRequest"
-    ]?.uploadUrl;
+    const uploadUrl =
+      registerData.value.uploadMechanism?.[
+        "com.linkedin.digitalmedia.uploading.MediaUploadHttpRequest"
+      ]?.uploadUrl;
     const mediaUrn = registerData.value.asset;
 
     if (!uploadUrl || !mediaUrn) {
@@ -69,11 +80,14 @@ async function registerUpload(mediaFile: MediaFileMetadata, authorUrn: string, t
       );
     }
 
-    log.info(`Upload registered successfully`, { mediaUrn, fileName: mediaFile.name });
+    log.info("Upload registered successfully", { mediaUrn, fileName: mediaFile.name });
     return { uploadUrl, mediaUrn };
   } catch (err: unknown) {
     const errMsg = getAxiosError(err);
-    log.error(`registerUpload failed for ${mediaFile.name}`, { error: errMsg, fileName: mediaFile.name });
+    log.error(`registerUpload failed for ${mediaFile.name}`, {
+      error: errMsg,
+      fileName: mediaFile.name,
+    });
     throw new Error(`LinkedIn registerUpload failed for "${mediaFile.name}": ${errMsg}`);
   }
 }
@@ -82,26 +96,21 @@ async function uploadBinary(mediaFile: MediaFileMetadata, uploadUrl: string) {
   let bodyData: ArrayBuffer | Uint8Array;
 
   if (mediaFile.readUrl) {
-    // SSRF Validation: Enforce HTTP/HTTPS, reject private/loopback/metadata URLs
     const safeValidation = validateSafeUrl(mediaFile.readUrl, { allowLocal: false });
     if (!safeValidation.isValid) {
-      log.error(`SSRF validation failed for media readUrl`, {
+      log.error("SSRF validation failed for media readUrl", {
         readUrl: sanitizeUrl(mediaFile.readUrl),
         error: safeValidation.error,
       });
       throw new Error(`Disallowed media readUrl: ${safeValidation.error || "Blocked URL"}`);
     }
 
-    // Verify hostname matches trusted Supabase storage host
     if (config.SUPABASE_URL) {
       try {
         const trustedHost = new URL(config.SUPABASE_URL).hostname.toLowerCase();
         const readUrlHost = new URL(mediaFile.readUrl).hostname.toLowerCase();
         if (readUrlHost !== trustedHost) {
-          log.error(`Media readUrl host mismatch`, {
-            trustedHost,
-            readUrlHost,
-          });
+          log.error("Media readUrl host mismatch", { trustedHost, readUrlHost });
           throw new Error(
             `Disallowed media readUrl host "${readUrlHost}". Host must match trusted Supabase storage host "${trustedHost}".`
           );
@@ -114,7 +123,11 @@ async function uploadBinary(mediaFile: MediaFileMetadata, uploadUrl: string) {
       }
     }
 
-    const downloadRes = await axios.get(mediaFile.readUrl, { responseType: "arraybuffer" });
+    const downloadRes = await axios.get(mediaFile.readUrl, {
+      responseType: "arraybuffer",
+      timeout: LINKEDIN_UPLOAD_TIMEOUT_MS,
+      maxRedirects: 0,
+    });
     bodyData = downloadRes.data;
   } else if (mediaFile.base64) {
     const base64Data = mediaFile.base64.split(",")[1] || mediaFile.base64;
@@ -127,7 +140,7 @@ async function uploadBinary(mediaFile: MediaFileMetadata, uploadUrl: string) {
     throw new Error(`mediaFile "${mediaFile.name}" is missing both readUrl and base64 data`);
   }
 
-  log.info(`Uploading binary data`, {
+  log.info("Uploading binary data", {
     fileName: mediaFile.name,
     targetUrl: sanitizeUrl(uploadUrl),
     bytes: bodyData.byteLength,
@@ -138,19 +151,29 @@ async function uploadBinary(mediaFile: MediaFileMetadata, uploadUrl: string) {
       headers: {
         "Content-Type": mediaFile.type,
       },
+      timeout: LINKEDIN_UPLOAD_TIMEOUT_MS,
+      maxRedirects: 0,
     });
-    log.info(`Binary upload completed successfully`, { fileName: mediaFile.name });
+    log.info("Binary upload completed successfully", { fileName: mediaFile.name });
     return { success: true };
   } catch (err: unknown) {
     const errMsg = getAxiosError(err);
-    log.error(`Binary upload failed for ${mediaFile.name}`, { error: errMsg, fileName: mediaFile.name });
+    log.error(`Binary upload failed for ${mediaFile.name}`, {
+      error: errMsg,
+      fileName: mediaFile.name,
+    });
     throw new Error(`LinkedIn file binary upload failed for "${mediaFile.name}": ${errMsg}`);
   }
 }
 
-async function pollAssetStatus(mediaUrn: string, token: string, maxRetries = 3) {
+export async function pollAssetStatus(
+  mediaUrn: string,
+  token: string,
+  maxRetries = 5,
+  pollIntervalMs = 600
+): Promise<{ isAvailable: boolean; status: string }> {
   const assetId = mediaUrn.replace(/^urn:li:digitalmediaAsset:/, "");
-  log.info(`Checking asset availability`, { assetId });
+  log.info("Checking asset availability", { assetId });
   let lastStatus = "UNKNOWN";
 
   for (let i = 0; i < maxRetries; i++) {
@@ -160,36 +183,44 @@ async function pollAssetStatus(mediaUrn: string, token: string, maxRetries = 3) 
           Authorization: `Bearer ${token}`,
           "X-Restli-Protocol-Version": "2.0.0",
         },
+        timeout: LINKEDIN_HTTP_TIMEOUT_MS,
+        maxRedirects: 0,
       });
-      const status = assetRes.data?.recipes?.[0]?.status;
+      const status = String(assetRes.data?.recipes?.[0]?.status || "UNKNOWN");
 
       if (status !== lastStatus) {
-        log.debug(`Asset status changed`, { assetId, status, attempt: i + 1 });
+        log.debug("Asset status changed", { assetId, status, attempt: i + 1 });
         lastStatus = status;
       }
 
       if (status === "AVAILABLE") {
-        log.info(`Asset is available`, { assetId, attempts: i + 1 });
-        return { isAvailable: true };
+        log.info("Asset is available", { assetId, attempts: i + 1 });
+        return { isAvailable: true, status };
       } else if (
         status === "PROCESSING_FAILED" ||
         status === "CLIENT_ERROR" ||
         status === "SERVER_ERROR"
       ) {
-        log.error(`Asset processing failed`, { assetId, status });
+        log.error("Asset processing failed", { assetId, status });
         throw new Error(`Asset processing failed for "${mediaUrn}" (Status: ${status}).`);
       }
     } catch (err: unknown) {
       if (err instanceof Error && !axios.isAxiosError(err)) {
         throw err;
       }
-      log.debug(`Asset polling note`, { assetId, status: getAxiosError(err) });
+      log.warn("Asset polling request failed", { assetId, attempt: i + 1, error: getAxiosError(err) });
     }
-    await new Promise((r) => setTimeout(r, 600));
+    if (i < maxRetries - 1) {
+      await new Promise((r) => setTimeout(r, pollIntervalMs));
+    }
   }
 
-  log.info(`Asset ready after synchronous upload confirmation`, { mediaUrn });
-  return { isAvailable: true };
+  log.error("LinkedIn asset did not reach AVAILABLE status before polling timeout", {
+    mediaUrn,
+    lastStatus,
+    attempts: maxRetries,
+  });
+  return { isAvailable: false, status: lastStatus };
 }
 
 async function createUgcPost(
@@ -199,7 +230,7 @@ async function createUgcPost(
   shareMediaCategory: string,
   mediaUrns: string[],
   mediaFiles: MediaFileMetadata[]
-) {
+): Promise<{ postUrl: string; postUrn?: string }> {
   const shareContent: LinkedInShareContent = {
     shareCommentary: { text: postContent },
     shareMediaCategory,
@@ -227,7 +258,7 @@ async function createUgcPost(
     },
   };
 
-  log.info(`Creating LinkedIn UGC post`, {
+  log.info("Creating LinkedIn UGC post", {
     authorUrn,
     mediaCategory: shareMediaCategory,
     mediaCount: mediaUrns.length,
@@ -241,30 +272,34 @@ async function createUgcPost(
         "Content-Type": "application/json",
         "X-Restli-Protocol-Version": "2.0.0",
       },
+      timeout: LINKEDIN_HTTP_TIMEOUT_MS,
+      maxRedirects: 0,
     });
 
     if (response.status === 201) {
-      const linkedinId =
+      const rawId =
         response.headers["x-restli-id"] ||
         response.headers["x-linkedin-id"] ||
         response.data?.id;
+      const linkedinId = typeof rawId === "string" && rawId.trim() ? rawId.trim() : undefined;
 
       let postUrl = "https://www.linkedin.com/";
+      let postUrn: string | undefined;
       if (linkedinId) {
-        if (linkedinId.startsWith("urn:li:share") || linkedinId.startsWith("urn:li:ugcPost")) {
-          postUrl = `https://www.linkedin.com/feed/update/${linkedinId}/`;
-        } else {
-          postUrl = `https://www.linkedin.com/feed/update/urn:li:share:${linkedinId}/`;
-        }
+        postUrn =
+          linkedinId.startsWith("urn:li:share") || linkedinId.startsWith("urn:li:ugcPost")
+            ? linkedinId
+            : `urn:li:share:${linkedinId}`;
+        postUrl = `https://www.linkedin.com/feed/update/${postUrn}/`;
       }
-      log.info(`LinkedIn post published successfully`, { postUrl, linkedinId });
-      return { postUrl };
+      log.info("LinkedIn post published successfully", { postUrl, postUrn });
+      return { postUrl, postUrn };
     } else {
       throw new Error(`LinkedIn API error: expected 201, got ${response.status}`);
     }
   } catch (err: unknown) {
     const errMsg = getAxiosError(err);
-    log.error(`LinkedIn UGC post creation failed`, { error: errMsg });
+    log.error("LinkedIn UGC post creation failed", { error: errMsg });
     throw new Error(`LinkedIn API error: ${errMsg}`);
   }
 }
@@ -290,18 +325,34 @@ export async function publishLinkedInPost(
 
   const mediaUrns: string[] = [];
   let shareMediaCategory = "NONE";
-
   const startTime = Date.now();
 
   try {
     if (mediaFiles && mediaFiles.length > 0) {
-      const hasDocument = mediaFiles.some((f) => !f.type.startsWith("image/"));
-      shareMediaCategory = hasDocument ? "DOCUMENT" : "IMAGE";
+      const images = mediaFiles.filter((f) => f.type.startsWith("image/"));
+      const docs = mediaFiles.filter((f) => !f.type.startsWith("image/"));
+
+      if (images.length > 0 && docs.length > 0) {
+        return {
+          error:
+            "LinkedIn does not allow mixing images and PDF documents in a single post. Attach either images or one document.",
+        };
+      }
+      if (docs.length > 1) {
+        return { error: "LinkedIn allows at most one PDF document per post." };
+      }
+
+      shareMediaCategory = docs.length > 0 ? "DOCUMENT" : "IMAGE";
 
       for (const mediaFile of mediaFiles) {
         const { uploadUrl, mediaUrn } = await registerUpload(mediaFile, authorUrn, token);
         await uploadBinary(mediaFile, uploadUrl);
-        await pollAssetStatus(mediaUrn, token);
+        const pollResult = await pollAssetStatus(mediaUrn, token);
+        if (!pollResult.isAvailable) {
+          throw new Error(
+            `LinkedIn media asset "${mediaFile.name}" was not ready for publishing (last status: ${pollResult.status}). Please retry.`
+          );
+        }
         mediaUrns.push(mediaUrn);
       }
     }
@@ -315,7 +366,7 @@ export async function publishLinkedInPost(
       mediaFiles || []
     );
 
-    log.info(`Total publish workflow completed`, {
+    log.info("Total publish workflow completed", {
       durationMs: Date.now() - startTime,
       postUrl: result.postUrl,
     });
@@ -323,8 +374,8 @@ export async function publishLinkedInPost(
     return result;
   } catch (error) {
     const durationMs = Date.now() - startTime;
-    const msg = error instanceof Error ? error.message : String(error);
-    log.error(`Publish workflow failed`, { error: msg, durationMs });
+    const msg = error instanceof Error ? redactSecrets(error.message) : redactSecrets(String(error));
+    log.error("Publish workflow failed", { error: msg, durationMs });
     return { error: msg };
   }
 }

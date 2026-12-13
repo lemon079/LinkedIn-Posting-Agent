@@ -12,18 +12,9 @@ const log = logger.child({ module: "Graph:researchGrounding" });
 /**
  * Research & Grounding node.
  *
- * Runs between analyzeIntake and generateDraft. Automatically decides
- * whether web search is useful for the current archetype, executes
- * targeted queries, and writes the results into state.searchContext
- * so generateDraft can reference them without owning search logic.
- *
- * Design decisions:
- * - The system decides when to search — there is no UI toggle.
- * - Search is eligible only for archetypes where public facts add value
- *   (contrarian, framework, comparison). Incident teardowns and hiring
- *   posts are about the user's own experience and should NOT be enriched
- *   with external data.
- * - Search failures are non-blocking: empty results = qualitative post.
+ * Runs between analyzeIntake and generateDraft when the user enables web search
+ * grounding AND the active archetype benefits from public benchmarks/data
+ * (contrarian, framework, comparison). Failures are non-blocking.
  */
 export async function researchGrounding(
   state: State,
@@ -38,7 +29,16 @@ export async function researchGrounding(
     state.activeArchetype || state.archetype || state.intake?.archetype || "auto";
   const topicLine = state.intake?.topic || state.topic || "";
 
-  // ── Archetype gating ────────────────────────────────────────────────
+  if (!state.webSearchEnabled) {
+    log.info("Web search disabled for this run", { archetype: activeArchetype });
+    return {
+      searchContext: "",
+      webSearchResults: [],
+      webSearchQueries: [],
+      webSearchSkippedReason: null,
+    };
+  }
+
   if (!isSearchEligibleArchetype(activeArchetype)) {
     const reason = `Archetype "${activeArchetype}" is not eligible for web search grounding`;
     try {
@@ -68,7 +68,6 @@ export async function researchGrounding(
     };
   }
 
-  // ── Query formulation ───────────────────────────────────────────────
   const searchQueries: string[] = [];
   const baseQuery = topicLine.trim();
 
@@ -91,7 +90,6 @@ export async function researchGrounding(
     searchQueries.push(`${baseQuery} industry data report`);
   }
 
-  // Cap at 3 queries
   const cappedQueries = searchQueries.slice(0, 3);
 
   log.info("Starting web search grounding", {
@@ -100,7 +98,6 @@ export async function researchGrounding(
     queries: cappedQueries,
   });
 
-  // ── Execute searches (in parallel via Promise.allSettled) ───────────
   const allResults: WebSearchResultItem[] = [];
   let searchSucceeded = false;
   let searchTimedOut = false;
@@ -140,7 +137,6 @@ export async function researchGrounding(
     }
   }
 
-  // ── Deduplicate results ─────────────────────────────────────────────
   const uniqueResults: WebSearchResultItem[] = [];
   const seen = new Set<string>();
   for (const r of allResults) {
@@ -152,7 +148,6 @@ export async function researchGrounding(
   }
   const finalResults = uniqueResults.slice(0, 6);
 
-  // ── Build search context string ─────────────────────────────────────
   let searchContext = "";
   if (finalResults.length > 0) {
     searchContext = [

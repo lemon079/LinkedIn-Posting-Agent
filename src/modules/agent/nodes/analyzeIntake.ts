@@ -1,33 +1,54 @@
 import { HumanMessage } from "@langchain/core/messages";
-import { createCriticLLM, withStructuredOutputFallbacks } from "../llm/factory";
-import { IntakeAnalysis, resolveIntakeOnLLMFailure } from "../core/schemas";
+import { createCriticLLM, withStructuredOutput } from "../llm/factory";
+import {
+  IntakeAnalysis,
+  DOMAIN_OPTIONS,
+  ARCHETYPE_OPTIONS,
+  TONE_OPTIONS,
+  resolveIntakeOnLLMFailure,
+} from "../core/schemas";
 import type { State } from "../core/state";
-
 import { inferDomain, inferAngle } from "../core/domains";
 import { getIntakePrompt } from "../core/prompts";
 import { invokeWithRetryAndTimeout, INTAKE_TIMEOUT_MS } from "../llm/timeout";
+import { OLLAMA_INTAKE_TIMEOUT_MS } from "@/lib/constants";
 import { logger } from "@/lib/logger";
-
 import type { RunnableConfig } from "@langchain/core/runnables";
 
 const log = logger.child({ module: "Graph:analyzeIntake" });
+const INTAKE_MAX_OUTPUT_TOKENS = 400;
+
+function sanitizeDomain(val: string | null | undefined, fallback: IntakeAnalysis["domain"]): IntakeAnalysis["domain"] {
+  if (val && (DOMAIN_OPTIONS as readonly string[]).includes(val)) {
+    return val as IntakeAnalysis["domain"];
+  }
+  return fallback;
+}
+
+function sanitizeArchetype(val: string | null | undefined, fallback: IntakeAnalysis["archetype"]): IntakeAnalysis["archetype"] {
+  if (val && (ARCHETYPE_OPTIONS as readonly string[]).includes(val)) {
+    return val as IntakeAnalysis["archetype"];
+  }
+  return fallback;
+}
+
+function sanitizeTone(val: string | null | undefined, fallback: IntakeAnalysis["tone"]): IntakeAnalysis["tone"] {
+  if (val && (TONE_OPTIONS as readonly string[]).includes(val)) {
+    return val as IntakeAnalysis["tone"];
+  }
+  return fallback;
+}
 
 const getLLMOpts = (state: State, config?: RunnableConfig) => ({
   provider: state.llmProvider || undefined,
-  apiKey: (config?.configurable?.apiKey as string) || state.llmApiKey || undefined,
+  apiKey: (config?.configurable?.apiKey as string) || undefined,
   model: state.llmModel || undefined,
   ollamaBaseUrl: state.ollamaBaseUrl || undefined,
   temperature: 0.1,
   maxReasoningTokens: 0,
+  maxTokens: INTAKE_MAX_OUTPUT_TOKENS,
 });
 
-/**
- * Intake Analyst node.
- *
- * Parses the user's raw topic + context into a structured IntakeAnalysis
- * using withStructuredOutput + zod schema. If the LLM call fails, falls
- * back to heuristic-based domain and angle inference with safe defaults for all fields.
- */
 export async function analyzeIntake(state: State, config?: RunnableConfig): Promise<Partial<State>> {
   if (state.error) {
     return {};
@@ -40,43 +61,46 @@ export async function analyzeIntake(state: State, config?: RunnableConfig): Prom
   const userArchetype = state.archetype || "auto";
   const userTone = state.tone || "auto";
 
-  log.info(`Starting intake analysis`, {
+  log.info("Starting intake analysis", {
     topic,
     userDomain,
     userArchetype,
     userTone,
   });
 
-  // If the user explicitly set domain/archetype/tone, use those — the LLM call for classification isn't even needed.
   const allExplicit =
     userDomain !== "auto" &&
     userArchetype !== "auto" &&
     userTone !== "auto";
+
   if (allExplicit) {
-    log.info(`All intake parameters explicitly configured by user, bypassing classification LLM`, {
-      domain: userDomain,
-      archetype: userArchetype,
-      tone: userTone,
+    const safeDomain = sanitizeDomain(userDomain, "general");
+    const safeArchetype = sanitizeArchetype(userArchetype, "auto");
+    const safeTone = sanitizeTone(userTone, "conversational");
+    log.info("All intake parameters explicitly configured by user, bypassing classification LLM", {
+      domain: safeDomain,
+      archetype: safeArchetype,
+      tone: safeTone,
     });
     const finalIntake: IntakeAnalysis = {
       topic,
       context,
-      domain: userDomain as IntakeAnalysis["domain"],
-      angle: inferAngle(topic, context, userDomain),
-      archetype: userArchetype as IntakeAnalysis["archetype"],
-      tone: userTone as IntakeAnalysis["tone"],
+      domain: safeDomain,
+      angle: inferAngle(topic, context, safeDomain),
+      archetype: safeArchetype,
+      tone: safeTone,
     };
     return {
       intake: finalIntake,
-      activeDomain: userDomain,
-      activeArchetype: userArchetype,
-      activeTone: userTone,
+      activeDomain: safeDomain,
+      activeArchetype: safeArchetype,
+      activeTone: safeTone,
     };
   }
 
   try {
     const llm = createCriticLLM(getLLMOpts(state, config));
-    const structuredLLM = withStructuredOutputFallbacks<IntakeAnalysis>(
+    const structuredLLM = withStructuredOutput<IntakeAnalysis>(
       llm,
       IntakeAnalysis,
       state.llmProvider === "ollama" ? { method: "jsonMode" } : undefined
@@ -86,11 +110,12 @@ export async function analyzeIntake(state: State, config?: RunnableConfig): Prom
     const intake = (await invokeWithRetryAndTimeout(
       (signal) => structuredLLM.invoke([new HumanMessage(prompt)], { signal }),
       {
-        timeoutMs: state.llmProvider === "ollama" ? 60000 : INTAKE_TIMEOUT_MS,
+        timeoutMs: state.llmProvider === "ollama" ? OLLAMA_INTAKE_TIMEOUT_MS : INTAKE_TIMEOUT_MS,
         maxRetries: 1,
         deadlineTimestamp: state.deadlineTimestamp,
+        signal: config?.signal,
         onRetry: (attempt, err, delay) => {
-          log.warn(`Intake analysis retry scheduled`, {
+          log.warn("Intake analysis retry scheduled", {
             attempt,
             error: err instanceof Error ? err.message : String(err),
             delayMs: Math.round(delay),
@@ -99,13 +124,12 @@ export async function analyzeIntake(state: State, config?: RunnableConfig): Prom
       }
     )) as IntakeAnalysis;
 
-    // If the user specified an explicit domain preference (other than 'auto'), respect it over model inference
+    const inferredDomain = sanitizeDomain(inferDomain(topic, context), "general");
     const resolvedDomain =
       userDomain && userDomain !== "auto"
-        ? userDomain
-        : intake.domain || inferDomain(topic, context);
+        ? sanitizeDomain(userDomain, inferredDomain)
+        : sanitizeDomain(intake.domain, inferredDomain);
 
-    // Heuristic detection of topic intent to prevent Auto-Select from fabricating incidents:
     const combinedText = `${topic} ${context}`.toLowerCase();
     const isHiring = /\b(?:hiring|we'?re hiring|job opening|recruiting|open role|looking for a|join our team|talent)\b/i.test(combinedText);
     const isDefinitionalOrExplainer =
@@ -113,20 +137,16 @@ export async function analyzeIntake(state: State, config?: RunnableConfig): Prom
       /\b(?:who is an?|what is an?|difference between|overview of|guide to|deep dive into|demystifying)\b/i.test(topic) ||
       !/(?:outage|incident|downtime|crashed|broke|latency spike|post-mortem|failure|bug|root cause)\b/i.test(combinedText);
 
-    // If the user specified an explicit archetype preference (other than 'auto'), respect it over model inference
-    let resolvedArchetype =
+    let resolvedArchetype: IntakeAnalysis["archetype"] =
       userArchetype && userArchetype !== "auto"
-        ? userArchetype
-        : intake.archetype || "auto";
+        ? sanitizeArchetype(userArchetype, "auto")
+        : sanitizeArchetype(intake.archetype, "auto");
 
-    // Auto-Select Guardrails:
     if (!userArchetype || userArchetype === "auto") {
       if (isHiring) {
         resolvedArchetype = "hiring";
       } else if (resolvedArchetype === "teardown" && isDefinitionalOrExplainer) {
-        // Prevent definitional questions (e.g. "who is a forward deployed engineer?")
-        // from being forced into Incident Teardown, which fabricates fake incidents
-        log.info(`Auto-Select corrected definitional topic from teardown to breakdown`, {
+        log.info("Auto-Select corrected definitional topic from teardown to breakdown", {
           topic,
           originalArchetype: resolvedArchetype,
           correctedArchetype: "breakdown",
@@ -137,21 +157,20 @@ export async function analyzeIntake(state: State, config?: RunnableConfig): Prom
       }
     }
 
-    // If the user specified an explicit tone preference, respect it over model inference
     const resolvedTone =
       userTone && userTone !== "auto" && userTone.trim()
-        ? userTone
-        : intake.tone || "conversational";
+        ? sanitizeTone(userTone, "conversational")
+        : sanitizeTone(intake.tone, "conversational");
 
     const finalIntake: IntakeAnalysis = {
       ...intake,
-      domain: resolvedDomain as IntakeAnalysis["domain"],
-      archetype: resolvedArchetype as IntakeAnalysis["archetype"],
-      tone: resolvedTone as IntakeAnalysis["tone"],
+      domain: resolvedDomain,
+      archetype: resolvedArchetype,
+      tone: resolvedTone,
     };
 
     const durationMs = Date.now() - startTime;
-    log.info(`Intake analysis completed`, {
+    log.info("Intake analysis completed", {
       domain: resolvedDomain,
       archetype: resolvedArchetype,
       tone: resolvedTone,
@@ -167,14 +186,14 @@ export async function analyzeIntake(state: State, config?: RunnableConfig): Prom
   } catch (error: unknown) {
     const durationMs = Date.now() - startTime;
     const msg = error instanceof Error ? error.message : "Unknown error";
-    log.warn(`Structured intake output failed, checking fallback resolution`, {
+    log.warn("Structured intake output failed, checking fallback resolution", {
       error: msg,
       durationMs,
     });
 
     const fallbackResolution = resolveIntakeOnLLMFailure(userDomain, userArchetype, userTone || "auto");
     if ("needsUserInput" in fallbackResolution) {
-      log.warn(`Intake classification failed and inputs were 'auto' — surfacing distinct error state requiring user input`, {
+      log.warn("Intake classification failed and inputs were 'auto'", {
         userDomain,
         userArchetype,
         userTone,
@@ -186,18 +205,18 @@ export async function analyzeIntake(state: State, config?: RunnableConfig): Prom
       };
     }
 
-    const fallbackDomain = fallbackResolution.domain;
-    const fallbackArchetype = fallbackResolution.archetype;
-    const fallbackTone = fallbackResolution.tone;
+    const fallbackDomain = sanitizeDomain(fallbackResolution.domain, "general");
+    const fallbackArchetype = sanitizeArchetype(fallbackResolution.archetype, "auto");
+    const fallbackTone = sanitizeTone(fallbackResolution.tone, "conversational");
     const fallbackAngle = inferAngle(topic, context, fallbackDomain);
 
     const fallbackIntake: IntakeAnalysis = {
       topic,
       context,
-      domain: fallbackDomain as IntakeAnalysis["domain"],
+      domain: fallbackDomain,
       angle: fallbackAngle,
-      archetype: fallbackArchetype as IntakeAnalysis["archetype"],
-      tone: fallbackTone as IntakeAnalysis["tone"],
+      archetype: fallbackArchetype,
+      tone: fallbackTone,
     };
 
     return {

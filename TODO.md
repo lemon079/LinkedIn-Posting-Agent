@@ -6,7 +6,7 @@
 
 ## 2. Simplify post creation UI panel for users
 
-- [x] Removed web search toggle from the UI composer; grounding is now handled autonomously by the `researchGrounding` graph node based on archetype eligibility.
+- [x] Wired opt-in web search toggle (`webSearchEnabled`) through `/api/draft` into `researchGrounding`, gated on archetype eligibility.
 - [ ] Streamline remaining controls, reduce visual clutter, and make post generation more intuitive and accessible.
 
 ## 3. Build a labeled eval set
@@ -31,7 +31,7 @@
 
 ## 7. Fix trace tagging in LangSmith
 
-- [ ] Tag every run with provider, model, and node name at minimum. This is what makes every later decision in this list something you can actually check against evidence — without it you're back to guessing whether a change helped.
+- [x] Tag every `/api/draft` run with domain, provider, and model alongside thread/user metadata.
 
 ## 8. Validate the same eval set on a second and third provider
 

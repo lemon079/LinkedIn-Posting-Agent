@@ -5,9 +5,9 @@ import { DOMAINS } from "../core/domains";
 import { getRecentHooks, addHook } from "@/modules/user/history";
 import { invokeWithRetryAndTimeout, DRAFT_TIMEOUT_MS } from "../llm/timeout";
 import { createLLM, detectServingProvider } from "../llm/factory";
+import { MIN_DRAFT_CHARS, OLLAMA_GENERATION_TIMEOUT_MS } from "@/lib/constants";
 import { logger } from "@/lib/logger";
-import type { LangChainMessageBlock } from "@/types";
-
+import type { LangChainMessageBlock, HookOption } from "@/types";
 import type { RunnableConfig } from "@langchain/core/runnables";
 
 const log = logger.child({ module: "Graph:generateDraft" });
@@ -21,25 +21,29 @@ const getLLMOpts = (
   maxTokens: number = DRAFT_MAX_OUTPUT_TOKENS
 ) => ({
   provider: state.llmProvider || undefined,
-  apiKey: (config?.configurable?.apiKey as string) || state.llmApiKey || undefined,
+  apiKey: (config?.configurable?.apiKey as string) || undefined,
   model: state.llmModel || undefined,
   ollamaBaseUrl: state.ollamaBaseUrl || undefined,
   maxReasoningTokens,
   maxTokens,
 });
 
-function extractDraftText(content: unknown): string {
-  let raw = "";
+function rawMessageToString(content: unknown): string {
   if (typeof content === "string") {
-    raw = content;
-  } else if (Array.isArray(content)) {
-    raw = (content as LangChainMessageBlock[])
+    return content;
+  }
+  if (Array.isArray(content)) {
+    return (content as LangChainMessageBlock[])
       .filter((part) => part.type === "text" && !part.thought && part.text)
       .map((part) => part.text)
       .join("");
   }
+  return "";
+}
 
-  // Strip [DRAFT] ... [/DRAFT] tags if present
+function extractDraftText(content: unknown): string {
+  const raw = rawMessageToString(content);
+
   let clean = raw;
   const draftMatch = raw.match(/\[DRAFT\]([\s\S]*?)\[\/DRAFT\]/i);
   if (draftMatch) {
@@ -53,10 +57,8 @@ function extractDraftText(content: unknown): string {
     }
   }
 
-  // Strip [HOOKS] ... [/HOOKS] if present inside the draft text
   clean = clean.replace(/\[HOOKS\][\s\S]*?\[\/HOOKS\]/gi, "").trim();
 
-  // Strip literal bracket tag wrappers (e.g. [HASHTAG], [HASHTAGS], [/HASHTAGS], [FIRST_COMMENT])
   clean = clean
     .replace(/\[\/?HASHTAGS?\]:?/gi, "")
     .replace(/\[\/?FIRST_COMMENT\]:?/gi, "")
@@ -66,7 +68,50 @@ function extractDraftText(content: unknown): string {
   return clean;
 }
 
-const MIN_DRAFT_CHARS = 50;
+const VALID_HOOK_TYPES = new Set<HookOption["type"]>([
+  "metric",
+  "contrarian",
+  "incident",
+  "hiring",
+  "curiosity",
+]);
+
+export function extractAlternativeHooks(content: unknown): HookOption[] {
+  const raw = rawMessageToString(content);
+  const hooksMatch = raw.match(/\[HOOKS\]([\s\S]*?)\[\/HOOKS\]/i);
+  if (!hooksMatch) return [];
+
+  let jsonBlock = hooksMatch[1].trim();
+  const fenceMatch = jsonBlock.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+  if (fenceMatch?.[1]) {
+    jsonBlock = fenceMatch[1].trim();
+  }
+
+  const startIdx = jsonBlock.indexOf("[");
+  const endIdx = jsonBlock.lastIndexOf("]");
+  if (startIdx === -1 || endIdx <= startIdx) return [];
+
+  try {
+    const parsed = JSON.parse(jsonBlock.slice(startIdx, endIdx + 1));
+    if (!Array.isArray(parsed)) return [];
+    const results: HookOption[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const hook = typeof rec.hook === "string" ? rec.hook.trim() : "";
+      if (!hook) continue;
+      const rawType = typeof rec.type === "string" ? rec.type.toLowerCase().trim() : "curiosity";
+      const type: HookOption["type"] = VALID_HOOK_TYPES.has(rawType as HookOption["type"])
+        ? (rawType as HookOption["type"])
+        : "curiosity";
+      const rationale = typeof rec.rationale === "string" ? rec.rationale.trim() : "";
+      results.push({ type, hook, rationale });
+    }
+    return results.slice(0, 5);
+  } catch {
+    return [];
+  }
+}
 
 const ARCHETYPE_INSTRUCTIONS: Record<string, string> = {
   teardown: `POST ARCHETYPE: Incident / Teardown
@@ -95,18 +140,6 @@ Structure:
 6. Clear CTA: State the exact next step (e.g. apply via link in first comment, DM me directly, or comment below).`,
 };
 
-/**
- * Draft Writer node.
- *
- * Takes structured intake analysis + domain config examples and produces
- * the first LinkedIn post draft. Uses the user's selected model (creative
- * quality matters here).
- *
- * Resilient Execution:
- * - Primary attempt: User's model with reasoning budget (timeout with AbortController).
- * - Fallback attempt: Non-reasoning fast generation (timeout with AbortController)
- *   if the primary attempt times out, fails, or produces an insufficient draft (< 50 chars).
- */
 export async function generateDraft(state: State, config?: RunnableConfig): Promise<Partial<State>> {
   if (state.error) {
     return {};
@@ -118,7 +151,6 @@ export async function generateDraft(state: State, config?: RunnableConfig): Prom
   const recentHooks = await getRecentHooks(state.userId, domainKey);
   const systemPrompt = getSystemPrompt(domainConfig, recentHooks);
 
-  // Build a richer prompt using structured intake when available
   const intake = state.intake;
   const topicLine = intake?.topic || state.topic || "";
   const contextLine = intake?.context || state.context || "";
@@ -134,7 +166,7 @@ export async function generateDraft(state: State, config?: RunnableConfig): Prom
 
   const toneLine = `Tone: ${activeTone}`;
 
-  log.info(`Generating initial draft`, {
+  log.info("Generating initial draft", {
     domain: domainKey,
     topic: topicLine,
     archetype: activeArchetype,
@@ -142,7 +174,6 @@ export async function generateDraft(state: State, config?: RunnableConfig): Prom
     hasAngle: Boolean(intake?.angle),
   });
 
-  // ── Web Search Grounding Context (populated by researchGrounding node) ──
   const searchContext = state.searchContext || "";
 
   const promptSections = [
@@ -218,7 +249,6 @@ export async function generateDraft(state: State, config?: RunnableConfig): Prom
 
   const prompt = promptSections.join("\n");
 
-  // ── 1. Primary Attempt (with reasoning budget) ──────────────────────────
   try {
     const llm = createLLM(getLLMOpts(state, config, 512));
     const response = await invokeWithRetryAndTimeout(
@@ -226,10 +256,11 @@ export async function generateDraft(state: State, config?: RunnableConfig): Prom
         return await llm.invoke([new HumanMessage(prompt)], { signal });
       },
       {
-        timeoutMs: state.llmProvider === "ollama" ? 90000 : DRAFT_TIMEOUT_MS,
+        timeoutMs: state.llmProvider === "ollama" ? OLLAMA_GENERATION_TIMEOUT_MS : DRAFT_TIMEOUT_MS,
         maxRetries: 2,
         initialDelayMs: 400,
         deadlineTimestamp: state.deadlineTimestamp,
+        signal: config?.signal,
         onRetry: (attempt, retryError) => {
           log.warn("Draft generation retry scheduled", {
             attempt,
@@ -240,15 +271,14 @@ export async function generateDraft(state: State, config?: RunnableConfig): Prom
     );
 
     const rawDraft = extractDraftText(response.content);
+    const alternativeHooks = extractAlternativeHooks(response.content);
 
-    // Validate draft quality and length at the node boundary: reject 0-char or insufficient output
     if (!rawDraft || rawDraft.trim().length < MIN_DRAFT_CHARS) {
       throw new Error(
         `Primary LLM produced empty or insufficient draft (${rawDraft?.trim().length || 0} chars, minimum ${MIN_DRAFT_CHARS})`
       );
     }
 
-    // Extract hook (first line) and save to history
     const hook = rawDraft.split("\n")[0]?.trim();
     if (hook && hook.length > 10) {
       await addHook(hook, state.userId, domainKey);
@@ -258,17 +288,19 @@ export async function generateDraft(state: State, config?: RunnableConfig): Prom
     const actualModel = serving.model || state.llmModel || undefined;
 
     const durationMs = Date.now() - startTime;
-    log.info(`Initial draft generated`, {
+    log.info("Initial draft generated", {
       servingProvider: serving.servingProvider,
       provider: serving.provider,
       model: actualModel,
       draftLengthChars: rawDraft.length,
+      hooksExtracted: alternativeHooks.length,
       durationMs,
     });
 
     return {
       draft: rawDraft,
       postContent: rawDraft,
+      alternativeHooks,
       servingProvider: serving.servingProvider,
       actualProvider: serving.provider,
       actualModel,
@@ -279,7 +311,7 @@ export async function generateDraft(state: State, config?: RunnableConfig): Prom
     const primaryMsg =
       primaryError instanceof Error ? primaryError.message : "Primary LLM draft error";
 
-    log.error(`Draft generation failed`, {
+    log.error("Draft generation failed", {
       error: primaryMsg,
       durationMs: totalDurationMs,
     });
@@ -291,4 +323,3 @@ export async function generateDraft(state: State, config?: RunnableConfig): Prom
     };
   }
 }
-

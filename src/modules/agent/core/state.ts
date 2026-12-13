@@ -1,6 +1,7 @@
 import { Annotation } from "@langchain/langgraph";
 import type { IntakeAnalysis, CritiqueResult } from "./schemas";
-import type { MediaFileMetadata } from "@/types/media";
+import type { AgentErrorDetails } from "./errors";
+import type { HookOption } from "@/types/stream";
 
 export const AgentState = Annotation.Root({
   // ── User-supplied inputs ──────────────────────────────────────────────
@@ -25,6 +26,10 @@ export const AgentState = Annotation.Root({
     reducer: (_x, y) => y,
     default: () => null,
   }),
+  webSearchEnabled: Annotation<boolean>({
+    reducer: (_x, y) => Boolean(y),
+    default: () => false,
+  }),
 
   // ── Intake analysis ───────────────────────────────────────────────────
   intake: Annotation<IntakeAnalysis | null>({
@@ -37,13 +42,13 @@ export const AgentState = Annotation.Root({
     reducer: (_x, y) => y,
     default: () => null,
   }),
-  postUrl: Annotation<string | null>({
-    reducer: (_x, y) => y,
-    default: () => null,
-  }),
   draft: Annotation<string>({
     reducer: (_x, y) => y,
     default: () => "",
+  }),
+  alternativeHooks: Annotation<HookOption[]>({
+    reducer: (_x, y) => y || [],
+    default: () => [],
   }),
   activeDomain: Annotation<string>({
     reducer: (_x, y) => y,
@@ -130,11 +135,7 @@ export const AgentState = Annotation.Root({
     default: () => null,
   }),
 
-  // ── LLM / LinkedIn configuration (non-sensitive; credentials passed via RunnableConfig) ──
-  linkedinUrn: Annotation<string | null>({
-    reducer: (_x, y) => y,
-    default: () => null,
-  }),
+  // ── Non-sensitive LLM metadata (secrets live strictly in RunnableConfig) ──
   llmProvider: Annotation<string | null>({
     reducer: (_x, y) => y,
     default: () => null,
@@ -144,10 +145,6 @@ export const AgentState = Annotation.Root({
     default: () => null,
   }),
   ollamaBaseUrl: Annotation<string | null>({
-    reducer: (_x, y) => y,
-    default: () => null,
-  }),
-  mediaFiles: Annotation<Array<MediaFileMetadata> | null>({
     reducer: (_x, y) => y,
     default: () => null,
   }),
@@ -189,7 +186,7 @@ export const AgentState = Annotation.Root({
     reducer: (_x, y) => y,
     default: () => null,
   }),
-  errorDetails: Annotation<{ status: "failed"; reason: string; retryable: boolean } | null>({
+  errorDetails: Annotation<AgentErrorDetails | null>({
     reducer: (_x, y) => y,
     default: () => null,
   }),
@@ -198,6 +195,8 @@ export const AgentState = Annotation.Root({
 type BaseAgentState = typeof AgentState.State;
 export type State = Omit<
   BaseAgentState,
+  | "webSearchEnabled"
+  | "alternativeHooks"
   | "webSearchResults"
   | "webSearchQueries"
   | "webSearchSkippedReason"
@@ -206,14 +205,13 @@ export type State = Omit<
   | "actualModel"
   | "errorDetails"
 > & {
-  // Backwards-compatible credential fields for callers (scrubbed from serialized checkpoints)
-  linkedinToken?: string | null;
-  llmApiKey?: string | null;
+  webSearchEnabled?: boolean;
+  alternativeHooks?: HookOption[];
   webSearchResults?: Array<{ title: string; domain: string }>;
   webSearchQueries?: string[];
   webSearchSkippedReason?: string | null;
   servingProvider?: string | null;
   actualProvider?: string | null;
   actualModel?: string | null;
-  errorDetails?: { status: "failed"; reason: string; retryable: boolean } | null;
+  errorDetails?: AgentErrorDetails | null;
 };

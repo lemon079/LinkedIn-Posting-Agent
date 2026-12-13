@@ -4,12 +4,15 @@ import { logger } from "@/lib/logger";
 import { redactSecrets } from "@/lib/utils";
 
 const log = logger.child({ module: "LinkedInTokenService" });
+const TOKEN_REFRESH_TIMEOUT_MS = 15_000;
 
 function getAxiosError(err: unknown): string {
   if (axios.isAxiosError(err)) {
     const status = err.response?.status;
     const data = err.response?.data;
-    return `${status}: ${typeof data === "object" ? JSON.stringify(data) : String(data || err.message)}`;
+    return redactSecrets(
+      `${status}: ${typeof data === "object" ? JSON.stringify(data) : String(data || err.message)}`
+    );
   }
   return redactSecrets(String(err));
 }
@@ -29,6 +32,8 @@ export async function refreshLinkedInAccessToken(
   try {
     const response = await axios.post(tokenUrl, params.toString(), {
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      timeout: TOKEN_REFRESH_TIMEOUT_MS,
+      maxRedirects: 0,
     });
 
     log.info("LinkedIn OAuth token refreshed successfully");

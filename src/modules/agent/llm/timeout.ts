@@ -1,20 +1,11 @@
+import { isTransientAgentError } from "../core/errors";
+
 export const DEFAULT_LLM_TIMEOUT_MS = 18000;
 export const DRAFT_TIMEOUT_MS = 18000;
-export const CROSS_PROVIDER_DRAFT_TIMEOUT_MS = 10000;
-export const FALLBACK_DRAFT_TIMEOUT_MS = 10000;
 export const INTAKE_TIMEOUT_MS = 10000;
 export const CRITIC_TIMEOUT_MS = 10000;
-export const CROSS_PROVIDER_CRITIC_TIMEOUT_MS = 6000;
 export const REFINE_TIMEOUT_MS = 12000;
 export const GUARDRAIL_TIMEOUT_MS = 5000;
-export const CROSS_PROVIDER_GUARDRAIL_TIMEOUT_MS = 4000;
-
-/**
- * Minimum viable timeout for any downstream LLM call.
- * Even when the global deadline is exhausted, we still grant this much time
- * so that lightweight safety/critique calls have a real chance to succeed
- * rather than being starved to an impossible 1s window.
- */
 export const MIN_VIABLE_LLM_TIMEOUT_MS = 4000;
 
 export function getRemainingTimeoutMs(
@@ -23,29 +14,21 @@ export function getRemainingTimeoutMs(
   minTimeoutMs: number = MIN_VIABLE_LLM_TIMEOUT_MS
 ): number {
   if (!deadlineTimestamp) return fallbackTimeoutMs;
-  const remaining = deadlineTimestamp - Date.now() - 1000; // 1s safety margin
+  const remaining = deadlineTimestamp - Date.now() - 1000;
   if (remaining <= minTimeoutMs) return minTimeoutMs;
   return Math.min(fallbackTimeoutMs, remaining);
 }
 
+export function isDeadlineExceeded(
+  deadlineTimestamp?: number | null,
+  minViableMs: number = MIN_VIABLE_LLM_TIMEOUT_MS
+): boolean {
+  if (!deadlineTimestamp) return false;
+  return deadlineTimestamp - Date.now() - 1000 < minViableMs;
+}
 
 export function isTransientLLMError(error: unknown): boolean {
-  if (!error) return false;
-  const msg = error instanceof Error ? error.message : String(error);
-  const lower = msg.toLowerCase();
-  return (
-    lower.includes("high demand") ||
-    lower.includes("overloaded") ||
-    lower.includes("rate limit") ||
-    lower.includes("quota exceeded") ||
-    lower.includes("resource_exhausted") ||
-    lower.includes("spikes in demand") ||
-    lower.includes("503") ||
-    lower.includes("429") ||
-    lower.includes("econnreset") ||
-    lower.includes("etimedout") ||
-    lower.includes("timed out")
-  );
+  return isTransientAgentError(error);
 }
 
 export async function invokeWithTimeout<T>(
@@ -65,7 +48,9 @@ export async function invokeWithTimeout<T>(
         if (abortController && !abortController.signal.aborted) {
           abortController.abort();
         }
-      } catch {}
+      } catch {
+        // Ignore abort listener errors
+      }
       reject(new Error(`LLM invocation timed out after ${timeoutMs}ms`));
     }, timeoutMs);
     if (typeof timeoutHandle.unref === "function") {
@@ -85,6 +70,7 @@ export interface RetryTimeoutOptions {
   maxRetries?: number;
   initialDelayMs?: number;
   deadlineTimestamp?: number | null;
+  signal?: AbortSignal;
   onRetry?: (attempt: number, error: unknown, delayMs: number) => void;
 }
 
@@ -99,8 +85,25 @@ export async function invokeWithRetryAndTimeout<T>(
   let lastError: unknown;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (opts.signal?.aborted) {
+      throw new Error("LLM invocation aborted by caller");
+    }
+
+    if (isDeadlineExceeded(opts.deadlineTimestamp)) {
+      throw new Error("Pipeline latency deadline exceeded before starting LLM call");
+    }
+
     const timeoutMs = getRemainingTimeoutMs(opts.deadlineTimestamp, configuredTimeout);
     const controller = new AbortController();
+
+    const onParentAbort = () => {
+      if (!controller.signal.aborted) {
+        controller.abort();
+      }
+    };
+    if (opts.signal) {
+      opts.signal.addEventListener("abort", onParentAbort, { once: true });
+    }
 
     try {
       return await invokeWithTimeout(invokeFn(controller.signal), timeoutMs, controller);
@@ -108,11 +111,9 @@ export async function invokeWithRetryAndTimeout<T>(
       lastError = err;
       const isTransient = isTransientLLMError(err);
 
-      if (attempt < maxRetries && isTransient) {
-        // Calculate exponential backoff with jitter
+      if (attempt < maxRetries && isTransient && !opts.signal?.aborted) {
         const delay = initialDelayMs * Math.pow(2, attempt) + Math.random() * 200;
-        if (opts.deadlineTimestamp && Date.now() + delay >= opts.deadlineTimestamp) {
-          // Deadline would be exceeded by waiting, throw immediately
+        if (opts.deadlineTimestamp && Date.now() + delay + MIN_VIABLE_LLM_TIMEOUT_MS >= opts.deadlineTimestamp) {
           break;
         }
         if (opts.onRetry) {
@@ -122,11 +123,13 @@ export async function invokeWithRetryAndTimeout<T>(
         continue;
       }
 
-      // Non-transient error or retries exhausted
       break;
+    } finally {
+      if (opts.signal) {
+        opts.signal.removeEventListener("abort", onParentAbort);
+      }
     }
   }
 
   throw lastError;
 }
-

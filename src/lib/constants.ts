@@ -1,1 +1,17 @@
 export const DEFAULT_OLLAMA_URL = "http://localhost:11434";
+
+export const MAX_LINKEDIN_POST_CHARS = 3000;
+export const MIN_DRAFT_CHARS = 50;
+export const FALLBACK_CRITIQUE_SCORE = 7;
+
+export const DRAFT_PIPELINE_DEADLINE_MS = 60_000;
+export const EVAL_PIPELINE_DEADLINE_MS = 180_000;
+
+export const OLLAMA_GUARDRAIL_TIMEOUT_MS = 30_000;
+export const OLLAMA_INTAKE_TIMEOUT_MS = 60_000;
+export const OLLAMA_GENERATION_TIMEOUT_MS = 90_000;
+
+export const MAX_TOPIC_CHARS = 500;
+export const MAX_CONTEXT_CHARS = 10_000;
+export const MAX_CURRENT_DRAFT_CHARS = 5_000;
+export const MAX_FOLLOW_UP_CHARS = 2_000;

@@ -4,10 +4,16 @@ export interface PublishRequest {
   threadId: string;
   draft: string;
   files?: MediaFileMetadata[] | null;
+  idempotencyKey?: string;
+  topic?: string;
+  domain?: string;
+  critiqueScore?: number | null;
 }
 
 export interface PublishResponse {
   postUrl?: string;
+  postUrn?: string;
+  alreadyPublished?: boolean;
   error?: string;
 }
 

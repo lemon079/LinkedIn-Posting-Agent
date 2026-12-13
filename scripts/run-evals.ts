@@ -1,9 +1,15 @@
 import "dotenv/config";
 import fs from "fs";
 import path from "path";
-import { agent } from "../src/modules/agent/graph";
 import type { State } from "../src/modules/agent/core/state";
 import { DOMAINS } from "../src/modules/agent/core/domains";
+import { EVAL_PIPELINE_DEADLINE_MS } from "../src/lib/constants";
+
+function writeFileAtomic(filePath: string, content: string): void {
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, content, "utf-8");
+  fs.renameSync(tmpPath, filePath);
+}
 
 interface EvalCase {
   id: string;
@@ -104,7 +110,9 @@ function escapeCsv(val: unknown): string {
 async function checkOllama(baseUrl: string, model: string): Promise<void> {
   console.log(`Connecting to Ollama at ${baseUrl}...`);
   try {
-    const res = await fetch(`${baseUrl}/api/tags`);
+    const res = await fetch(`${baseUrl}/api/tags`, {
+      signal: AbortSignal.timeout(5000),
+    });
     if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`);
     const data = (await res.json()) as { models?: Array<{ name: string }> };
     const available = (data.models || []).map((m) => m.name);
@@ -127,6 +135,7 @@ async function checkOllama(baseUrl: string, model: string): Promise<void> {
 
 async function run() {
   const opts = parseArgs();
+  const { agent } = await import("../src/modules/agent/graph");
 
   console.log("===============================================================");
   console.log("             LINKEDIN AGENT EVALUATION RUNNER                  ");
@@ -183,8 +192,8 @@ async function run() {
     const c = casesToRun[idx];
     const caseNum = idx + 1;
 
-    if (opts.resume && completedResults[c.id]) {
-      console.log(`[${caseNum}/${totalCases}] Skipping already completed case: ${c.id}`);
+    if (opts.resume && completedResults[c.id]?.status === "success") {
+      console.log(`[${caseNum}/${totalCases}] Skipping already succeeded case: ${c.id}`);
       continue;
     }
 
@@ -203,9 +212,8 @@ async function run() {
       userId: null,
       llmProvider: opts.provider,
       llmModel: opts.model,
-      llmApiKey: opts.provider === "gemini" ? opts.geminiApiKey : null,
       ollamaBaseUrl: opts.provider === "ollama" ? opts.ollamaBaseUrl : null,
-      deadlineTimestamp: Date.now() + 180_000,
+      deadlineTimestamp: Date.now() + EVAL_PIPELINE_DEADLINE_MS,
       intake: null,
       plan: "",
       searchContext: "",
@@ -219,13 +227,9 @@ async function run() {
       bestDraft: "",
       bestScore: 0,
       postContent: null,
-      postUrl: null,
       retries: 0,
       error: null,
       reasoningSteps: [],
-      linkedinToken: null,
-      linkedinUrn: null,
-      mediaFiles: null,
       failedNode: null,
       lastFailedNode: null,
       errorRecoveryCount: 0,
@@ -234,10 +238,8 @@ async function run() {
       servingProvider: null,
     };
 
-    const threadConfig = {
-      configurable: {
-        thread_id: `eval-${c.id}-${Date.now()}`,
-      },
+    const runConfigurable = {
+      apiKey: opts.provider === "gemini" ? opts.geminiApiKey : undefined,
     };
 
     const executedNodes: string[] = [];
@@ -245,10 +247,16 @@ async function run() {
     try {
       const stream = agent.streamEvents(initialState, {
         version: "v2",
-        configurable: threadConfig.configurable,
+        configurable: runConfigurable,
       });
 
+      let rootRunId: string | undefined;
+      let values: Partial<State> = {};
+
       for await (const event of stream) {
+        if (!rootRunId && event.run_id) {
+          rootRunId = event.run_id;
+        }
         if (event.event === "on_chain_start" && event.name) {
           if (!executedNodes.includes(event.name) && [
             "analyzeIntake",
@@ -262,12 +270,12 @@ async function run() {
           ].includes(event.name)) {
             executedNodes.push(event.name);
           }
+        } else if (event.event === "on_chain_end" && rootRunId && event.run_id === rootRunId && event.data?.output) {
+          values = event.data.output as Partial<State>;
         }
       }
 
-      const finalState = await agent.getState(threadConfig);
       const durationMs = Date.now() - startTime;
-      const values = finalState.values;
 
       const actualDomain = values.intake?.domain || values.activeDomain || null;
       const actualArchetype = values.intake?.archetype || values.activeArchetype || null;
@@ -292,6 +300,7 @@ async function run() {
       const critique = values.critique;
       const criticRan = Boolean(critique);
       const isFailOpen = critique?.hookReason === "Fallback evaluation";
+      const caseError = values.error || (!postText.trim() ? "Empty postContent generated" : null);
 
       const resultRecord: CaseEvalResult = {
         id: c.id,
@@ -324,16 +333,16 @@ async function run() {
         postContent: postText,
         executedNodes,
         durationMs,
-        error: values.error || null,
-        status: values.error ? "error" : "success",
+        error: caseError,
+        status: caseError ? "error" : "success",
         timestamp: new Date().toISOString(),
       };
 
       completedResults[c.id] = resultRecord;
-      fs.writeFileSync(checkpointFile, JSON.stringify(completedResults, null, 2), "utf-8");
+      writeFileAtomic(checkpointFile, JSON.stringify(completedResults, null, 2));
 
       console.log(
-        `   -> [DONE] ${Math.round(durationMs / 1000)}s | Domain: ${actualDomain} (${classificationMatch === null ? "N/A" : classificationMatch ? "MATCH" : "MISMATCH"}) | Length: ${draftLength} chars | Critic: ${critique?.score ?? "N/A"} (${critique?.verdict ?? "none"})`
+        `   -> [${resultRecord.status.toUpperCase()}] ${Math.round(durationMs / 1000)}s | Domain: ${actualDomain} (${classificationMatch === null ? "N/A" : classificationMatch ? "MATCH" : "MISMATCH"}) | Length: ${draftLength} chars | Critic: ${critique?.score ?? "N/A"} (${critique?.verdict ?? "none"})`
       );
     } catch (caseErr) {
       const durationMs = Date.now() - startTime;
@@ -377,7 +386,7 @@ async function run() {
       };
 
       completedResults[c.id] = resultRecord;
-      fs.writeFileSync(checkpointFile, JSON.stringify(completedResults, null, 2), "utf-8");
+      writeFileAtomic(checkpointFile, JSON.stringify(completedResults, null, 2));
     }
   }
 
@@ -389,7 +398,7 @@ async function run() {
 
   // 1. JSON Export
   const resultsJsonPath = path.join(opts.outputDir, "results.json");
-  fs.writeFileSync(resultsJsonPath, JSON.stringify(allResults, null, 2), "utf-8");
+  writeFileAtomic(resultsJsonPath, JSON.stringify(allResults, null, 2));
   console.log(`Saved JSON results: ${resultsJsonPath}`);
 
   // 2. CSV Export for Human Scoring
@@ -447,14 +456,21 @@ async function run() {
     ];
     csvRows.push(row.join(","));
   }
-  fs.writeFileSync(csvPath, csvRows.join("\n"), "utf-8");
+  writeFileAtomic(csvPath, csvRows.join("\n"));
   console.log(`Saved Human Scoring Sheet: ${csvPath}`);
 
   // 3. Markdown Summary Report
   const summaryPath = path.join(opts.outputDir, "summary.md");
   const summaryMd = generateMarkdownSummary(allResults, opts);
-  fs.writeFileSync(summaryPath, summaryMd, "utf-8");
+  writeFileAtomic(summaryPath, summaryMd);
   console.log(`Saved Markdown Summary: ${summaryPath}\n`);
+
+  const erroredCount = allResults.filter((r) => r.status === "error").length;
+  if (erroredCount > 0) {
+    console.error(`Evaluation completed with ${erroredCount} failed case(s).`);
+    process.exitCode = 1;
+    return;
+  }
 
   console.log("Evaluation run complete!");
 }

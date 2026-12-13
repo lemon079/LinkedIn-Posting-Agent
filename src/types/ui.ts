@@ -6,7 +6,7 @@ import type { HookOption } from "./stream";
 export type { HookOption };
 
 /**
- * Shared base props for topic composition across ControlPanel and AssistantComposer.
+ * Props for topic composition in AssistantComposer.
  */
 export interface BaseComposerProps {
   customTopic: string;
@@ -25,12 +25,14 @@ export interface BaseComposerProps {
   onGenerate: (instruction?: string | React.MouseEvent<HTMLElement>) => void;
   hasDraft?: boolean;
   reasoningSteps?: Array<{ title: string; output: string }>;
+  critiqueScore?: number | null;
+  critiqueVerdict?: string | null;
   onRefine?: (instruction: string) => void;
   onNewPost?: () => void;
 }
 
 /**
- * Shared base props for thread draft editing across EditorPanel and AssistantThread.
+ * Props for thread draft editing in AssistantThread.
  */
 export interface BaseThreadEditorProps {
   runId?: string | null;
